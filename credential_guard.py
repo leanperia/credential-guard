@@ -164,6 +164,7 @@ SAFE_GLOB_EXTENSIONS = frozenset(
         "sql",
         "proto",
         "graphql",
+        "txt",
     }
 )
 
@@ -341,7 +342,7 @@ SAFE_GREP_GLOB = re.compile(
     r"(?i)^(?:\*\*/)?\*\.("
     r"py|ts|tsx|js|jsx|mjs|cjs|md|mdx|rs|go|java|kt|"
     r"c|h|cc|cpp|hpp|css|scss|html|vue|svelte|toml|yml|yaml|"
-    r"sh|bash|zsh|sql|proto|graphql"
+    r"sh|bash|zsh|sql|proto|graphql|txt"
     r")$"
 )
 

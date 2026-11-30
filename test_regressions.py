@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -17,6 +18,27 @@ class CredentialGuardRegressions(unittest.TestCase):
         self.assertEqual(guard.decide({"command": command})["permission"], "allow")
         self.assertEqual(guard.decide({"command": "rg --files fixture.pem"})["permission"], "deny")
         self.assertEqual(guard.decide({"command": "cat fixture.pem"})["permission"], "deny")
+
+    def test_text_filter_allows_benign_search_but_credential_filter_stays_blocked(self):
+        with TemporaryDirectory() as temp:
+            project = Path(temp)
+            (project / "notes.txt").write_text("ordinary engineering note\n")
+            (project / ".env").write_text("DEMO_TOKEN=synthetic-search-value\n")
+            base = {
+                "tool_name": "grep",
+                "cwd": str(project),
+                "tool_input": {"path": str(project), "pattern": "DEMO_TOKEN"},
+            }
+            text_search = {
+                **base,
+                "tool_input": {**base["tool_input"], "include": "*.txt"},
+            }
+            credential_search = {
+                **base,
+                "tool_input": {**base["tool_input"], "include": ".env*"},
+            }
+            self.assertEqual(guard.decide(text_search)["permission"], "allow")
+            self.assertEqual(guard.decide(credential_search)["permission"], "deny")
 
     def test_tree_check_finds_protected_entries_and_symlinks(self):
         with TemporaryDirectory() as temp:
@@ -75,6 +97,18 @@ class CredentialGuardRegressions(unittest.TestCase):
                     "metadata": {"display": [{"text": "***", "lines": 1}]},
                 },
             )
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the Pi adapter")
+    def test_pi_adapter_blocks_and_redacts(self):
+        test_file = Path(guard.__file__).parent / "pi" / "credential-guard.test.mjs"
+        result = subprocess.run(
+            ["node", "--experimental-strip-types", str(test_file)],
+            text=True,
+            capture_output=True,
+            timeout=45,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Pi adapter checks passed", result.stdout)
 
 
 if __name__ == "__main__":

@@ -51,6 +51,23 @@ Restart OpenCode and verify both an ordinary read and a denied credential read u
 
 The plugin masks known values in output, titles, and metadata. It looks for values in the project directory. To include values from another source, start OpenCode with `CREDENTIAL_GUARD_VALUES_FILE` pointing to an explicit file with one value per line. Keep that file outside the repository.
 
+## Pi
+
+The extension was tested with Pi 1.7.0. With Python 3 on your path, add a symlink in Pi's user extension directory.
+
+```sh
+mkdir -p ~/.pi/agent/extensions
+ln -s /absolute/path/credential-guard/pi/credential-guard.ts ~/.pi/agent/extensions/credential-guard.ts
+```
+
+Restart Pi or run `/reload`, then verify both an ordinary read and a denied credential read using synthetic values. For a one-off check, use `pi --extension /absolute/path/credential-guard/pi/credential-guard.ts`.
+
+The extension checks agent tool calls, maps Pi's `find` tool to the guard's glob policy, and redacts tool-result content, details, and structured content before the next provider request and session persistence. It looks for values in the project directory. `CREDENTIAL_GUARD_VALUES_FILE` can add an explicit file with one value per line; keep that file outside the repository.
+
+The native 1.7.0 replay used synthetic values and a loopback provider. Guarded runs kept the marker out of provider requests, JSON tool events, and saved sessions; the unguarded control exposed it on all three surfaces.
+
+## Cursor
+
 The Cursor command wrapper is included and tested at the protocol level.
 
 ## Local checks
@@ -58,6 +75,8 @@ The Cursor command wrapper is included and tested at the protocol level.
 ```sh
 python3 test_guard.py
 python3 -m unittest test_regressions
+# Optional direct adapter check (Node.js 22.19+):
+node --experimental-strip-types pi/credential-guard.test.mjs
 ```
 
 The fixtures contain synthetic values. `.local/` is gitignored for private notes and optional local audit data. Set `CREDENTIAL_GUARD_AUDIT=1` when running the Python entry point to record event names and decisions locally.
