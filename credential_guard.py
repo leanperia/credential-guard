@@ -471,19 +471,33 @@ def _resolve_existing(path: str, payload: dict) -> Path | None:
 def _tree_has_sensitive(root: Path) -> bool:
     """True if root is a credential file, or a directory that contains one."""
     try:
+        if _is_sensitive_path(str(root)):
+            return True
         if root.is_file():
-            return _is_sensitive_path(root.name)
+            return False
         if not root.is_dir():
             return False
-        t0 = time.monotonic()
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            if time.monotonic() - t0 > WALK_BUDGET_S:
+        home = Path.home().resolve()
+        auth_paths = {str(home / path) for path in OPENCODE_AUTH_RELPATHS}
+        pending = [root.resolve()]
+        deadline = time.monotonic() + WALK_BUDGET_S
+        while pending:
+            if time.monotonic() > deadline:
                 return True
-            dirnames[:] = [d for d in dirnames if d not in SKIP_WALK_DIRS]
-            for fn in filenames:
-                if _is_sensitive_path(str(Path(dirpath) / fn)):
-                    return True
-    except OSError:
+            directory = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if time.monotonic() > deadline:
+                        return True
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name not in SKIP_WALK_DIRS:
+                            pending.append(Path(entry.path))
+                        continue
+                    if _name_is_sensitive(entry.name, directory.name) or entry.path in auth_paths:
+                        return True
+                    if entry.is_symlink() and _is_sensitive_path(entry.path):
+                        return True
+    except (OSError, RuntimeError, ValueError):
         return True
     return False
 
@@ -889,12 +903,39 @@ def _relaxable_mention(command: str) -> bool:
     return False
 
 
+def _is_filename_inventory(command: str) -> bool:
+    """Recognize simple ripgrep file inventories with literal exclude globs."""
+    if not command.startswith("rg ") or re.search(r"[$\x60;&|<>\\(){}\r\n]", command):
+        return False
+    try:
+        head, mode, *args = shlex.split(command)
+    except ValueError:
+        return False
+    if (head, mode) != ("rg", "--files"):
+        return False
+    args = iter(args)
+    for arg in args:
+        if arg in {"--hidden", "--no-config"}:
+            continue
+        if arg in {"-g", "--glob"}:
+            if re.fullmatch(r"![a-zA-Z0-9_./*?-]+", next(args, "")) is None:
+                return False
+            continue
+        if not re.fullmatch(r"[a-zA-Z0-9_./-]+", arg) or arg.startswith("-"):
+            return False
+        if _is_sensitive_path(arg):
+            return False
+    return True
+
+
 def _classify_command(command: str) -> tuple[bool, str | None]:
     """Return ``(blocked, rule)`` for a shell command."""
     if not command.strip():
         return False, None
     if _is_blessed_keyname_shell(command):
         return False, "blessed_allow"
+    if _is_filename_inventory(command):
+        return False, "filename_inventory"
     if ENV_DUMP_RE.search(command):
         return True, "env_dump"
 
@@ -1145,9 +1186,6 @@ def _collect_secret_values(cwd: str | None, values_file: str | None) -> set[str]
     deadline = time.monotonic() + REDACT_WALK_BUDGET_S
     if isinstance(cwd, str) and cwd:
         _scavenge_dir(cwd, values, deadline)
-    home = os.path.expanduser("~")
-    if home:
-        _scavenge_dir(home, values, deadline)
     if values_file:
         with open(values_file, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -1242,6 +1280,23 @@ def _redact_text(text: str, values: set[str]) -> tuple[str, int]:
     return text, count + blob_count
 
 
+def _redact_json(value: Any, values: set[str]) -> tuple[Any, int]:
+    if isinstance(value, str):
+        return _redact_text(value, values)
+    if isinstance(value, list):
+        items = [_redact_json(item, values) for item in value]
+        return [item for item, _ in items], sum(count for _, count in items)
+    if isinstance(value, dict):
+        result = {}
+        substitutions = 0
+        for key, item in value.items():
+            safe_key, key_count = _redact_text(key, values)
+            result[safe_key], value_count = _redact_json(item, values)
+            substitutions += key_count + value_count
+        return result, substitutions
+    return value, 0
+
+
 def _audit_redact(n_substitutions: int) -> None:
     if os.environ.get("CREDENTIAL_GUARD_AUDIT") != "1":
         return
@@ -1292,7 +1347,11 @@ def _redact_main(args: list[str]) -> int:
         data = sys.stdin.buffer.read()
         text = data.decode("utf-8", errors="replace")
         values = _collect_secret_values(cwd, values_file)
-        scrubbed, n = _redact_text(text, values)
+        if "--redact-json" in args:
+            result, n = _redact_json(json.loads(text), values)
+            scrubbed = json.dumps(result)
+        else:
+            scrubbed, n = _redact_text(text, values)
         sys.stdout.write(scrubbed)
         sys.stdout.flush()
         _audit_redact(n)
@@ -1324,7 +1383,7 @@ def _audit(payload: dict, decision: dict, rule: str | None) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if "--redact" in args:
+    if "--redact" in args or "--redact-json" in args:
         return _redact_main(args)
 
     raw = sys.stdin.buffer.read()

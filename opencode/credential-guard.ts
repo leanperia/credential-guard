@@ -21,14 +21,15 @@ const REDACT_TIMEOUT_MS = 15_000
 const REDACT_MAX_BUFFER = 64 * 1024 * 1024
 const WITHHELD = "[redaction-failed: output withheld]"
 
-type Decision = "allow" | "deny"
+type ToolResult = { title?: string; output?: string; metadata?: unknown }
 
-function decide(tool: string, args: Record<string, unknown>): Decision {
+function allows(tool: string, args: Record<string, unknown>, cwd?: string): boolean {
   const toolInput = args ?? {}
   const hook: Record<string, unknown> = {
     hook_event_name: "preToolUse",
     tool_name: tool,
     tool_input: toolInput,
+    cwd,
   }
   // OpenCode nests shell args under tool_input, but the engine reads the
   // command from the top level. Worse, its path scan would treat the whole
@@ -46,74 +47,74 @@ function decide(tool: string, args: Record<string, unknown>): Decision {
     input: payload,
     encoding: "utf8",
     timeout: DECIDE_TIMEOUT_MS,
+    cwd,
     env: { ...process.env, ...GATE_ENV },
   })
-  if (proc.error || proc.status === null) {
-    return "deny"
+  if (proc.error || proc.status !== 0) {
+    return false
   }
-  let body: { permission?: string } = {}
   try {
-    body = JSON.parse((proc.stdout || "").trim() || "{}") as { permission?: string }
+    return JSON.parse(proc.stdout)?.permission === "allow"
   } catch {
-    return "deny"
+    return false
   }
-  if (proc.status === 2 || body.permission === "deny") {
-    return "deny"
-  }
-  return "allow"
 }
 
-/**
- * Scrub known credential values out of arbitrary tool output.
- *
- * Fail closed: on spawn error/timeout — or any non-zero exit that produced no
- * stdout — the caller must never see the original text, so a withheld
- * placeholder is returned instead.
- */
-function redact(text: string, cwd?: string): string {
-  const args = [GUARD, "--redact"]
+// Send all display fields in one call so the project's values are collected once.
+function redact(result: ToolResult, cwd?: string): ToolResult {
+  const args = [GUARD, "--redact-json"]
   if (cwd) {
     args.push("--cwd", cwd)
   }
-  const proc = spawnSync(PYTHON, args, {
-    input: text,
-    encoding: "utf8",
-    timeout: REDACT_TIMEOUT_MS,
-    maxBuffer: REDACT_MAX_BUFFER,
-  })
-  if (proc.error || proc.status === null) {
-    return WITHHELD
+  const valuesFile = process.env.CREDENTIAL_GUARD_VALUES_FILE
+  if (valuesFile) {
+    args.push("--values-file", valuesFile)
   }
-  // The engine writes the scrubbed text — or its own withholding notice — to
-  // stdout on every path, so trust any stdout it produced.
-  if (typeof proc.stdout === "string" && proc.stdout.length > 0) {
-    return proc.stdout
+  try {
+    const proc = spawnSync(PYTHON, args, {
+      input: JSON.stringify(result),
+      encoding: "utf8",
+      timeout: REDACT_TIMEOUT_MS,
+      maxBuffer: REDACT_MAX_BUFFER,
+    })
+    if (!proc.error && proc.status === 0) {
+      const checked = JSON.parse(proc.stdout)
+      if (
+        checked && typeof checked === "object" && !Array.isArray(checked) &&
+        typeof checked.output === typeof result.output &&
+        typeof checked.title === typeof result.title &&
+        (result.metadata === undefined || "metadata" in checked)
+      ) {
+        return checked as ToolResult
+      }
+    }
+  } catch {
+    // A failed check must not return the original display fields.
   }
-  return proc.status === 0 ? "" : WITHHELD
+  return { title: "Credential guard", output: WITHHELD, metadata: {} }
 }
 
 const CredentialGuard = async (input?: {
   directory?: string | null
   worktree?: string | null
 }) => {
-  // Plugin init hands us the project directory; use it so the redactor
-  // scavenges the same tree the tool ran in (it always scans $HOME too).
   const cwd = (input && (input.directory || input.worktree)) || undefined
   return {
     "tool.execute.before": async (
       hookInput: { tool: string },
       output: { args?: Record<string, unknown> },
     ) => {
-      if (decide(hookInput.tool, output.args || {}) === "deny") {
+      if (!allows(hookInput.tool, output.args || {}, cwd)) {
         throw new Error(MSG)
       }
     },
     "tool.execute.after": async (
       _hookInput: { tool: string; args?: Record<string, unknown> },
-      output: { title?: string; output?: string; metadata?: unknown },
+      output: ToolResult,
     ) => {
-      if (typeof output.output === "string" && output.output.length > 0) {
-        output.output = redact(output.output, cwd)
+      const { title, output: text, metadata } = output
+      if (title !== undefined || text !== undefined || metadata !== undefined) {
+        Object.assign(output, redact({ title, output: text, metadata }, cwd))
       }
     },
   }

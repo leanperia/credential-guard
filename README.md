@@ -49,12 +49,23 @@ ln -s /absolute/path/credential-guard/opencode/credential-guard.ts ~/.config/ope
 
 Restart OpenCode and verify both an ordinary read and a denied credential read using the synthetic fixture. OpenCode 2 uses a newer plugin API and needs its own compatibility check.
 
+The plugin masks known values in output, titles, and metadata. It looks for values in the project directory. To include values from another source, start OpenCode with `CREDENTIAL_GUARD_VALUES_FILE` pointing to an explicit file with one value per line. Keep that file outside the repository.
+
 The Cursor command wrapper is included and tested at the protocol level.
 
 ## Local checks
 
 ```sh
 python3 test_guard.py
+python3 -m unittest test_regressions
 ```
 
 The fixtures contain synthetic values. `.local/` is gitignored for private notes and optional local audit data. Set `CREDENTIAL_GUARD_AUDIT=1` when running the Python entry point to record event names and decisions locally.
+
+## Search benchmark
+
+```sh
+python3 benchmarks/search.py
+```
+
+On a warm synthetic tree containing 12,000 ordinary files, the broad search pre-check took **59 ms median CPU**, down from **803 ms** before the directory-walk change. A source-scoped search stayed near **28 ms**. The measurement covers the hook subprocess and excludes the search itself and model latency. Pass `--baseline` with a path to an earlier copy of `credential_guard.py` to repeat the paired comparison.
