@@ -4,6 +4,10 @@ Credential Guard checks supported coding-agent tool calls for accidental credent
 
 Use the client's filesystem sandbox and permissions to enforce access. The hooks inspect tool arguments and have bounded coverage. Codex can withhold a supported Bash result from the next model request after the command has run. Raw output can still appear in local command events and saved sessions.
 
+## Supported platform
+
+**Linux only**, including the Linux side of WSL2. Windows is untested: no suite runs there, `run_guard.sh` needs bash, and the benchmark harness requires POSIX CPU accounting. Windows-related material and the full gap list live in `windows/` (git-tracked) until a port is started.
+
 ## Codex CLI
 
 The adapter was tested with Codex CLI 0.169.0 and 0.172.0. Add these entries to the top-level `hooks` object in your user `hooks.json`. Merge with any existing entries and replace `/absolute/path` with the checkout's location.

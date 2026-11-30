@@ -19,6 +19,7 @@ import pathlib
 import shlex
 import shutil
 import subprocess
+import sys
 import unittest
 
 SOURCE = pathlib.Path(__file__).resolve().parents[2]
@@ -36,7 +37,7 @@ CODEX_CLI = (
 
 def invoke(event, env, cwd):
     result = subprocess.run(
-        ["/usr/bin/python3", str(ADAPTER)], input=json.dumps(event),
+        [sys.executable, str(ADAPTER)], input=json.dumps(event),
         cwd=str(cwd), env=env, text=True, capture_output=True, timeout=10)
     return result.returncode, result.stderr.strip()
 

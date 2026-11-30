@@ -26,8 +26,13 @@ import argparse
 import datetime
 import json
 import os
-import resource
 import statistics
+try:
+    import resource
+    _HAVE_RESOURCE = True
+except ImportError:  # Windows and other non-POSIX platforms.
+    resource = None  # type: ignore[assignment]
+    _HAVE_RESOURCE = False
 import subprocess
 import sys
 import tempfile
@@ -52,6 +57,9 @@ TASKS: list[tuple[str, dict, str]] = [
 
 
 def child_cpu() -> float:
+    # Linux-only: child CPU accounting needs POSIX getrusage.
+    if not _HAVE_RESOURCE:
+        raise SystemExit("task_matrix.py is Linux-only (the resource module is unavailable)")
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return usage.ru_utime + usage.ru_stime
 
