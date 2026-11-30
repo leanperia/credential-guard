@@ -98,6 +98,39 @@ class CredentialGuardRegressions(unittest.TestCase):
                 },
             )
 
+    def test_redaction_cache_hits_and_invalidates(self):
+        with TemporaryDirectory() as temp:
+            project = Path(temp)
+            (project / ".env").write_text("DEMO_TOKEN=synthetic-cache-aaa111\n")
+            guard._REDACT_CACHE.clear()
+            first = guard._collect_secret_values(str(project), None)
+            self.assertIn("synthetic-cache-aaa111", first)
+            # Second call on the unchanged tree is served from cache.
+            second = guard._collect_secret_values(str(project), None)
+            self.assertEqual(first, second)
+            self.assertTrue(guard._REDACT_CACHE)
+            # New content changes size/mtime, so the fingerprint invalidates.
+            (project / ".env").write_text("DEMO_TOKEN=synthetic-cache-bbb222\n")
+            third = guard._collect_secret_values(str(project), None)
+            self.assertIn("synthetic-cache-bbb222", third)
+            self.assertNotIn("synthetic-cache-aaa111", third)
+            guard._REDACT_CACHE.clear()
+
+    def test_project_scan_opt_out_uses_values_file_only(self):
+        with TemporaryDirectory() as temp:
+            project = Path(temp)
+            project_value = "synthetic-project-scan-333"
+            file_value = "synthetic-values-file-444"
+            (project / ".env").write_text(f"DEMO_TOKEN={project_value}\n")
+            values_file = project / "values.txt"
+            values_file.write_text(f"{file_value}\n")
+            text = f"{project_value} {file_value}"
+            with patch.dict("os.environ", {"CREDENTIAL_GUARD_PROJECT_SCAN": "0"}):
+                values = guard._collect_secret_values(str(project), str(values_file))
+            self.assertNotIn(project_value, values)
+            self.assertIn(file_value, values)
+            guard._REDACT_CACHE.clear()
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the Pi adapter")
     def test_pi_adapter_blocks_and_redacts(self):
         test_file = Path(guard.__file__).parent / "pi" / "credential-guard.test.mjs"

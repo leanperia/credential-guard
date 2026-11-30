@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process"
+import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 
 const GUARD = fileURLToPath(new URL("../credential_guard.py", import.meta.url))
@@ -23,7 +23,70 @@ const WITHHELD = "[redaction-failed: output withheld]"
 
 type ToolResult = { title?: string; output?: string; metadata?: unknown }
 
-function allows(tool: string, args: Record<string, unknown>, cwd?: string): boolean {
+function runGuard(
+  args: string[],
+  input: string,
+  options: { timeoutMs: number; maxBuffer: number; cwd?: string; env?: NodeJS.ProcessEnv },
+): Promise<{ status: number | null; stdout: string }> {
+  return new Promise((resolve) => {
+    let stdout = ""
+    let settled = false
+    const finish = (status: number | null) => {
+      if (settled) return
+      settled = true
+      resolve({ status, stdout })
+    }
+    let child
+    try {
+      child = spawn(PYTHON, args, {
+        cwd: options.cwd,
+        env: options.env,
+        stdio: ["pipe", "pipe", "ignore"],
+      })
+    } catch {
+      finish(null)
+      return
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL")
+      } catch {
+        // Already exited; finish() below reports the timeout.
+      }
+      finish(null)
+    }, options.timeoutMs)
+    timer.unref?.()
+    child.stdout.setEncoding("utf8")
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk
+      if (stdout.length > options.maxBuffer) {
+        try {
+          child.kill("SIGKILL")
+        } catch {
+          // Ignored: finish() reports the over-limit run as failed.
+        }
+        finish(null)
+      }
+    })
+    child.on("error", () => {
+      clearTimeout(timer)
+      finish(null)
+    })
+    child.on("close", (code) => {
+      clearTimeout(timer)
+      finish(code)
+    })
+    try {
+      child.stdin.write(input)
+      child.stdin.end()
+    } catch {
+      clearTimeout(timer)
+      finish(null)
+    }
+  })
+}
+
+async function allows(tool: string, args: Record<string, unknown>, cwd?: string): Promise<boolean> {
   const toolInput = args ?? {}
   const hook: Record<string, unknown> = {
     hook_event_name: "preToolUse",
@@ -43,14 +106,13 @@ function allows(tool: string, args: Record<string, unknown>, cwd?: string): bool
     hook.tool_input = rest
   }
   const payload = JSON.stringify(hook)
-  const proc = spawnSync(PYTHON, [GUARD], {
-    input: payload,
-    encoding: "utf8",
-    timeout: DECIDE_TIMEOUT_MS,
+  const proc = await runGuard([GUARD], payload, {
+    timeoutMs: DECIDE_TIMEOUT_MS,
+    maxBuffer: 1024 * 1024,
     cwd,
     env: { ...process.env, ...GATE_ENV },
   })
-  if (proc.error || proc.status !== 0) {
+  if (proc.status !== 0) {
     return false
   }
   try {
@@ -61,7 +123,7 @@ function allows(tool: string, args: Record<string, unknown>, cwd?: string): bool
 }
 
 // Send all display fields in one call so the project's values are collected once.
-function redact(result: ToolResult, cwd?: string): ToolResult {
+async function redact(result: ToolResult, cwd?: string): Promise<ToolResult> {
   const args = [GUARD, "--redact-json"]
   if (cwd) {
     args.push("--cwd", cwd)
@@ -71,13 +133,11 @@ function redact(result: ToolResult, cwd?: string): ToolResult {
     args.push("--values-file", valuesFile)
   }
   try {
-    const proc = spawnSync(PYTHON, args, {
-      input: JSON.stringify(result),
-      encoding: "utf8",
-      timeout: REDACT_TIMEOUT_MS,
+    const proc = await runGuard(args, JSON.stringify(result), {
+      timeoutMs: REDACT_TIMEOUT_MS,
       maxBuffer: REDACT_MAX_BUFFER,
     })
-    if (!proc.error && proc.status === 0) {
+    if (proc.status === 0) {
       const checked = JSON.parse(proc.stdout)
       if (
         checked && typeof checked === "object" && !Array.isArray(checked) &&
@@ -104,7 +164,7 @@ const CredentialGuard = async (input?: {
       hookInput: { tool: string },
       output: { args?: Record<string, unknown> },
     ) => {
-      if (!allows(hookInput.tool, output.args || {}, cwd)) {
+      if (!(await allows(hookInput.tool, output.args || {}, cwd))) {
         throw new Error(MSG)
       }
     },
@@ -114,7 +174,7 @@ const CredentialGuard = async (input?: {
     ) => {
       const { title, output: text, metadata } = output
       if (title !== undefined || text !== undefined || metadata !== undefined) {
-        Object.assign(output, redact({ title, output: text, metadata }, cwd))
+        Object.assign(output, await redact({ title, output: text, metadata }, cwd))
       }
     },
   }

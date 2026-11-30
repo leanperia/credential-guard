@@ -1182,17 +1182,121 @@ def _scavenge_dir(root: str, out: set[str], deadline: float) -> None:
                     out.add(value)
 
 
+# Cache scavenged redaction values within one process. The fingerprint walk
+# only stats sensitive basenames (no content reads, no symlink resolution),
+# so repeat --redact calls on an unchanged tree skip the expensive scan.
+# Bypass with CREDENTIAL_GUARD_NO_CACHE=1 (used by tests that mutate files).
+_REDACT_CACHE: dict[tuple[str, str], tuple[tuple, frozenset[str]]] = {}
+_REDACT_CACHE_MAX = 64
+
+
+def _values_file_signature(path: str) -> tuple[int, int] | None:
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (stat.st_size, stat.st_mtime_ns)
+
+
+def _sensitive_files_fingerprint(root: str, deadline: float) -> tuple | None:
+    """Cheap fingerprint of sensitive files under ``root``.
+
+    Returns a sorted tuple of ``(relpath, size, mtime_ns)`` entries, or
+    ``None`` when the walk exceeds ``deadline`` (caller must not cache).
+    """
+    if not os.path.isdir(root):
+        return ()
+    root_abs = os.path.abspath(root)
+    entries: list[tuple[str, int, int]] = []
+    pending = [root_abs]
+    while pending:
+        if time.monotonic() > deadline:
+            return None
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                children = list(it)
+        except OSError:
+            continue
+        try:
+            depth = os.path.relpath(directory, root_abs).count(os.sep)
+        except ValueError:
+            depth = 0
+        if depth >= REDACT_MAX_DEPTH:
+            continue
+        parent = os.path.basename(directory)
+        for entry in children:
+            if time.monotonic() > deadline:
+                return None
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name not in SKIP_WALK_DIRS:
+                        pending.append(entry.path)
+                    continue
+            except OSError:
+                continue
+            if not _name_is_sensitive(entry.name, parent):
+                continue
+            try:
+                stat = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            try:
+                rel = os.path.relpath(entry.path, root_abs)
+            except ValueError:
+                rel = entry.path
+            entries.append((rel, stat.st_size, stat.st_mtime_ns))
+    entries.sort()
+    return tuple(entries)
+
+
 def _collect_secret_values(cwd: str | None, values_file: str | None) -> set[str]:
-    values: set[str] = set()
+    if os.environ.get("CREDENTIAL_GUARD_NO_CACHE") == "1":
+        values: set[str] = set()
+        deadline = time.monotonic() + REDACT_WALK_BUDGET_S
+        if isinstance(cwd, str) and cwd:
+            _scavenge_dir(cwd, values, deadline)
+        if values_file:
+            with open(values_file, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    value = line.rstrip("\n")
+                    if _keep_value(value):
+                        values.add(value)
+        return values
+    # Opt-out for latency-sensitive setups with an explicit values file:
+    # CREDENTIAL_GUARD_PROJECT_SCAN=0 skips the project-tree scan and uses
+    # only values from --values-file. Default scans the project (back-compat).
+    if os.environ.get("CREDENTIAL_GUARD_PROJECT_SCAN") == "0":
+        cwd_abs = ""
+    else:
+        cwd_abs = os.path.abspath(cwd) if isinstance(cwd, str) and cwd else ""
+    vf_abs = os.path.abspath(values_file) if values_file else ""
+    key = (cwd_abs, vf_abs)
+    fingerprint_deadline = time.monotonic() + REDACT_WALK_BUDGET_S
+    fingerprint = (
+        _sensitive_files_fingerprint(cwd_abs, fingerprint_deadline)
+        if cwd_abs
+        else ()
+    )
+    vf_sig = _values_file_signature(vf_abs) if vf_abs else None
+    if fingerprint is not None:
+        cached = _REDACT_CACHE.get(key)
+        if cached is not None and cached[0] == (fingerprint, vf_sig):
+            return set(cached[1])
+    values = set()
     deadline = time.monotonic() + REDACT_WALK_BUDGET_S
-    if isinstance(cwd, str) and cwd:
-        _scavenge_dir(cwd, values, deadline)
-    if values_file:
-        with open(values_file, "r", encoding="utf-8", errors="replace") as fh:
+    if cwd_abs:
+        _scavenge_dir(cwd_abs, values, deadline)
+    if vf_abs:
+        with open(vf_abs, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 value = line.rstrip("\n")
                 if _keep_value(value):
                     values.add(value)
+    if fingerprint is not None:
+        if len(_REDACT_CACHE) >= _REDACT_CACHE_MAX:
+            _REDACT_CACHE.pop(next(iter(_REDACT_CACHE)))
+        _REDACT_CACHE[key] = ((fingerprint, vf_sig), frozenset(values))
     return values
 
 
