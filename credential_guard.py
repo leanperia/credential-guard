@@ -5,9 +5,9 @@ Blocks reads / greps / shell dumps of credential files by path and by common
 shell patterns. Content scanners (e.g. mintmcp) are complementary — this gate
 is filename/command based so dummy secrets still get blocked.
 
-Policy: the path block is the security boundary. Key-name-only greps,
-non-printing file ops, and committed ``.env.example`` templates are allowed;
-every content-producing read of a credential path is denied. The ``--redact``
+Policy: the path block is the security boundary. Only non-printing key-name
+greps and committed ``.env.example`` templates are allowed; every other
+shell command mentioning a credential path is denied. The ``--redact``
 scrubber is a best-effort backstop against accidental display, not an
 exfiltration control.
 
@@ -73,7 +73,7 @@ SENSITIVE_BASENAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-PATHISH_KEYS = {
+FILE_PATH_KEYS = {
     "file_path",
     "filePath",
     "path",
@@ -81,21 +81,8 @@ PATHISH_KEYS = {
     "targetFile",
     "target_directory",
     "targetDirectory",
-    "glob",
-    "glob_pattern",
-    "globPattern",
 }
-
-# Shell verbs that dump file contents.
-DUMP_VERBS = re.compile(
-    r"(?i)(?:^|[;&|`\n]|\b(?:bash|sh|zsh|pwsh|powershell)\b[^;&|]*\s-c\s)"
-    r".*?\b("
-    r"type|cat|Get-Content|gc|more|less|head|tail|sed|awk|"
-    r"xxd|od|hexdump|base64|"
-    r"python(?:3)?|py|node|ruby|perl|"
-    r"grep|rg|ripgrep|Select-String"
-    r")\b"
-)
+PATHISH_KEYS = FILE_PATH_KEYS | {"glob", "glob_pattern", "globPattern"}
 
 ENV_DUMP_RE = re.compile(
     r"(?i)(^|[\s;&|])("
@@ -176,11 +163,21 @@ AGENT_MSG = (
     "not allowed.\n"
     "Sanctioned lanes:\n"
     "1) Key names only via shell: grep -oE '^[A-Za-z0-9_]+=' FILE | sort -u; "
-    "grep -c '^KEY=' FILE; grep -q '^KEY=' FILE; grep PAT FILE | cut -d= -f1\n"
+    "grep -c '^KEY=' FILE; grep -q '^KEY=' FILE\n"
     "2) Ask the operator to run credential-file operations by hand."
 )
 
 USER_MSG = "Blocked: credential / env file access is not allowed for the agent."
+
+SEARCH_AGENT_MSG = (
+    "Credential guard blocked this search because its file filter could include "
+    "credential files. Retry with a file filter for the source you need, such as "
+    "`[!.]*.js` for JavaScript or `[!.]*.py` for Python."
+)
+SEARCH_USER_MSG = (
+    "Credential search blocked because its file filter could include "
+    "credential files. Scope the file filter to your source, e.g. `[!.]*.js` or `[!.]*.py`."
+)
 
 AUDIT_LOG = Path(__file__).resolve().parent / ".local" / "hook_audit.log"
 
@@ -240,6 +237,17 @@ def _expanduser_safe(raw: str) -> str:
         return raw
 
 
+SCOPED_SENSITIVE_DIRS = frozenset({
+    ".aws",
+    ".ssh",
+    ".azure",
+    ".gcloud",
+    ".kube",
+    ".docker",
+})
+SCOPED_SENSITIVE_NAMES = frozenset({"credentials", "config"})
+
+
 def _name_is_sensitive(name: str, parent: str = "") -> bool:
     if not name:
         return False
@@ -248,14 +256,7 @@ def _name_is_sensitive(name: str, parent: str = "") -> bool:
     if name in SENSITIVE_BASENAMES or SENSITIVE_BASENAME_RE.match(name):
         return True
     # .aws/credentials and .ssh/config — basename alone is too common.
-    if name.lower() in {"credentials", "config"} and parent.lower() in {
-        ".aws",
-        ".ssh",
-        ".azure",
-        ".gcloud",
-        ".kube",
-        ".docker",
-    }:
+    if name.lower() in SCOPED_SENSITIVE_NAMES and parent.lower() in SCOPED_SENSITIVE_DIRS:
         return True
     return False
 
@@ -269,29 +270,50 @@ OPENCODE_AUTH_RELPATHS = {
 }
 
 
-def _is_opencode_auth(path: str | None) -> bool:
-    """True only when ``path`` resolves into opencode's credential store."""
-    if not path:
-        return False
-    raw = path.strip().strip("\"'")
-    if not raw:
+def _client_credential_paths() -> set[str]:
+    """Resolved active client stores and the explicit redaction values file."""
+    paths: set[str] = set()
+
+    def add(path: str | None) -> None:
+        if not path:
+            return
+        try:
+            paths.add(os.path.realpath(_expanduser_safe(path)))
+        except (OSError, RuntimeError, ValueError):
+            return
+
+    home = os.path.expanduser("~")
+    for rel in OPENCODE_AUTH_RELPATHS:
+        add(os.path.join(home, rel))
+    for env_name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME"):
+        root = os.environ.get(env_name)
+        if root:
+            add(os.path.join(root, "opencode", "auth.json"))
+    agent_dirs = [os.path.join(home, ".pi", "agent")]
+    if os.environ.get("PI_CODING_AGENT_DIR"):
+        agent_dirs.append(os.environ["PI_CODING_AGENT_DIR"])
+    for directory in agent_dirs:
+        add(os.path.join(directory, "auth.json"))
+        add(os.path.join(directory, "mcp-auth.json"))
+    add(os.environ.get("CREDENTIAL_GUARD_VALUES_FILE"))
+    return paths
+
+
+def _is_client_credential_path(path: str | None) -> bool:
+    if not path or not path.strip().strip("\"'"):
         return False
     try:
-        home = os.path.realpath(os.path.expanduser("~"))
-        resolved = os.path.realpath(_expanduser_safe(raw))
-        if not resolved.startswith(home + os.sep):
-            return False
-        rel = os.path.relpath(resolved, home).replace(os.sep, "/")
+        resolved = os.path.realpath(_expanduser_safe(path.strip().strip("\"'")))
     except (OSError, RuntimeError, ValueError):
         return False
-    return rel in OPENCODE_AUTH_RELPATHS
+    return resolved in _client_credential_paths()
 
 
 def _is_sensitive_path(path: str | None) -> bool:
     """True for credential basenames, and for symlinks whose target is one."""
     if not path:
         return False
-    if _is_opencode_auth(path):
+    if _is_client_credential_path(path):
         return True
     name = _basename(path)
     parent = ""
@@ -309,6 +331,27 @@ def _is_sensitive_path(path: str | None) -> bool:
     except (OSError, RuntimeError):
         pass
     return False
+
+
+def _is_sensitive_path_in_context(path: str | None, payload: dict | None) -> bool:
+    """Check a path as written and relative to the caller's workspace."""
+    if _is_sensitive_path(path):
+        return True
+    if not path or payload is None:
+        return False
+    raw = path.strip().strip("\"'")
+    if not raw or Path(raw).is_absolute():
+        return False
+    bases: list[str] = []
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd:
+        bases.append(cwd)
+    roots = payload.get("workspace_roots")
+    if isinstance(roots, list):
+        bases.extend(root for root in roots if isinstance(root, str) and root)
+    return any(
+        _is_sensitive_path(str(Path(base) / raw)) for base in bases
+    )
 
 
 def _is_sensitive_glob(pat: str | None) -> bool:
@@ -389,7 +432,7 @@ _GLOB_SENSITIVITY_PROBES = (
     "cert.key",
     "store.p12",
     "cert.pfx",
-)
+) + tuple(f".env.{extension}" for extension in sorted(SAFE_GLOB_EXTENSIONS))
 
 
 def _one_glob_can_match_sensitive(pat: str) -> bool:
@@ -398,6 +441,10 @@ def _one_glob_can_match_sensitive(pat: str) -> bool:
         return True
     base = p.split("/")[-1] or p
     low = base.lower()
+    # Tool backends such as ripgrep interpret a leading '!' as negation:
+    # ``!*.txt`` includes nearly everything else, including credential files.
+    if p.startswith("!") or low.startswith("!"):
+        return True
     if low in SAFE_BASENAMES:
         return False
     if _name_is_sensitive(base):
@@ -407,6 +454,13 @@ def _one_glob_can_match_sensitive(pat: str) -> bool:
     if low.startswith(".env"):
         return True
     if low in {n.lower() for n in SENSITIVE_BASENAMES}:
+        return True
+    # A safe final extension is insufficient: ``*.txt`` also matches the
+    # protected basename ``.env.txt``. Check actual glob semantics first;
+    # ``[!.]*.txt`` excludes that overlap and remains useful.
+    if any(c in base for c in "*?[]") and any(
+        fnmatch.fnmatchcase(probe, low) for probe in _GLOB_SENSITIVITY_PROBES
+    ):
         return True
     if "." in base:
         ext = base.rsplit(".", 1)[1].lower()
@@ -445,7 +499,7 @@ def _glob_can_match_sensitive(pattern: str | None) -> bool:
 
 
 def _resolve_existing(path: str, payload: dict) -> Path | None:
-    raw = Path(path)
+    raw = Path(_expanduser_safe(path))
     candidates: list[Path] = []
     if raw.is_absolute():
         candidates.append(raw)
@@ -478,8 +532,7 @@ def _tree_has_sensitive(root: Path) -> bool:
             return False
         if not root.is_dir():
             return False
-        home = Path.home().resolve()
-        auth_paths = {str(home / path) for path in OPENCODE_AUTH_RELPATHS}
+        auth_paths = _client_credential_paths()
         pending = [root.resolve()]
         deadline = time.monotonic() + WALK_BUDGET_S
         while pending:
@@ -512,19 +565,86 @@ def _tool_input_dict(tool_input: Any) -> dict:
     return tool_input if isinstance(tool_input, dict) else {}
 
 
+def _glob_matches_name(pattern: str, name: str) -> bool:
+    """True if ``pattern`` (after brace expansion) can match basename ``name``."""
+    low_name = name.lower()
+    for expanded in _brace_expand(pattern):
+        p = expanded.replace("\\", "/").strip()
+        if not p or p.startswith("!"):
+            return True
+        base = p.split("/")[-1] or p
+        if fnmatch.fnmatchcase(low_name, base.lower()):
+            return True
+    return False
+
+
+def _search_paths(payload: dict, tool_input: dict) -> list[str]:
+    paths = [
+        value
+        for source in (payload, tool_input)
+        for key in FILE_PATH_KEYS
+        if isinstance(value := source.get(key), str) and value
+    ]
+    if not paths:
+        cwd = payload.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            paths = [cwd]
+        else:
+            roots = payload.get("workspace_roots") or []
+            paths = [r for r in roots if isinstance(r, str)] or [str(Path.cwd())]
+    return paths
+
+
+def _search_hits_configured_path(
+    paths: list[str], payload: dict, pat: str
+) -> str | None:
+    """Block filtered searches whose root and glob reach a scoped/configured secret."""
+    protected_paths = [Path(p) for p in _client_credential_paths()]
+    matched_scoped_names = [n for n in SCOPED_SENSITIVE_NAMES if _glob_matches_name(pat, n)]
+    for p in paths:
+        resolved = _resolve_existing(p, payload)
+        try:
+            if resolved is not None:
+                root = resolved.resolve()
+            else:
+                raw = Path(_expanduser_safe(p))
+                if raw.is_absolute():
+                    root = raw.resolve()
+                elif isinstance(payload.get("cwd"), str) and payload["cwd"]:
+                    root = (Path(payload["cwd"]) / raw).resolve()
+                else:
+                    continue
+        except (OSError, RuntimeError, ValueError):
+            return "sensitive_glob"
+        for protected in protected_paths:
+            if protected == root or protected.is_relative_to(root):
+                if _glob_matches_name(pat, protected.name):
+                    return "sensitive_glob"
+        if matched_scoped_names:
+            if root.name.lower() in SCOPED_SENSITIVE_DIRS:
+                return "sensitive_glob"
+            if root.is_dir():
+                for d in SCOPED_SENSITIVE_DIRS:
+                    for n in matched_scoped_names:
+                        if (root / d / n).exists():
+                            return "sensitive_glob"
+    return None
+
+
 def _search_hits_sensitive(payload: dict, tool: str) -> str | None:
     """Return a rule name if the search call should be denied, else None.
 
-    - glob tool: never tree-walk; judge only the file pattern.
-    - grep/ripgrep tool: a safe file-selection pattern allows outright;
-      otherwise fall back to the (rare) tree walk.
+    - glob tool: never tree-walk; judge the file pattern and configured paths.
+    - grep/ripgrep tool: when a safe file-selection pattern is present, check
+      configured protected paths and otherwise allow without a tree walk;
+      unfiltered or unsafe-pattern searches fall back to the tree walk.
     """
     tl = tool.lower()
     if tl not in {"grep", "glob", "ripgrep"}:
         return None
     tool_input = _tool_input_dict(payload.get("tool_input"))
     pat = None
-    for key in ("include", "glob", "glob_pattern"):
+    for key in ("include", "glob", "glob_pattern", "globPattern"):
         v = tool_input.get(key)
         if isinstance(v, str) and v.strip():
             pat = v
@@ -533,23 +653,21 @@ def _search_hits_sensitive(payload: dict, tool: str) -> str | None:
         v = tool_input.get("pattern")
         if isinstance(v, str) and v.strip():
             pat = v
+
+    paths = _search_paths(payload, tool_input)
+
     if tl == "glob":
         if pat is None:
             return None
-        return "sensitive_glob" if _glob_can_match_sensitive(pat) else None
+        if _glob_can_match_sensitive(pat):
+            return "sensitive_glob"
+        return _search_hits_configured_path(paths, payload, pat)
 
-    # grep / ripgrep: source-only file pattern selected -> no tree walk.
+    # grep / ripgrep: source-only file pattern selected -> check configured
+    # protected paths without walking the whole tree.
     if pat is not None and not _glob_can_match_sensitive(pat):
-        return None
+        return _search_hits_configured_path(paths, payload, pat)
 
-    paths = _paths_from_payload(payload)
-    if not paths:
-        cwd = payload.get("cwd")
-        if isinstance(cwd, str) and cwd:
-            paths = [cwd]
-        else:
-            roots = payload.get("workspace_roots") or []
-            paths = [r for r in roots if isinstance(r, str)]
     for p in paths:
         resolved = _resolve_existing(p, payload)
         if resolved is not None and _tree_has_sensitive(resolved):
@@ -557,16 +675,20 @@ def _search_hits_sensitive(payload: dict, tool: str) -> str | None:
     return None
 
 
-def _walk_paths(obj: Any, out: list[str]) -> None:
+def _walk_paths(
+    obj: Any, out: list[str], *, skip_keys: frozenset[str] = frozenset()
+) -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
+            if k in skip_keys:
+                continue
             if isinstance(v, str) and v:
                 if k in PATHISH_KEYS or _is_sensitive_path(v):
                     out.append(v)
-            _walk_paths(v, out)
+            _walk_paths(v, out, skip_keys=skip_keys)
     elif isinstance(obj, list):
         for item in obj:
-            _walk_paths(item, out)
+            _walk_paths(item, out, skip_keys=skip_keys)
 
 
 def _paths_from_payload(payload: dict) -> list[str]:
@@ -581,7 +703,9 @@ def _paths_from_payload(payload: dict) -> list[str]:
             tool_input = json.loads(tool_input)
         except json.JSONDecodeError:
             tool_input = {}
-    _walk_paths(tool_input, out)
+    # In grep/ripgrep, ``pattern`` is the searched text regex, not a file path.
+    skip = frozenset({"pattern"}) if _tool_name(payload).lower() in {"grep", "ripgrep"} else frozenset()
+    _walk_paths(tool_input, out, skip_keys=skip)
     _walk_paths(payload.get("attachments"), out)
     return out
 
@@ -661,82 +785,55 @@ def _stage_head_index(toks: list[str]) -> int | None:
     return None
 
 
-def _short_flags(toks: list[str]) -> set[str]:
-    flags: set[str] = set()
-    for t in toks:
-        if t.startswith("--") or not t.startswith("-") or len(t) < 2:
-            continue
-        for ch in t[1:]:
-            flags.add(ch)
-    return flags
-
-
 def _token_matches_keyname_pattern(tok: str) -> bool:
     """``^[A-Za-z0-9_]+=`` style key-name regex, nothing after the ``=``."""
     t = tok.strip().strip("'\"")
     return bool(re.fullmatch(r"\^\[[A-Za-z0-9_\-]+\]\+=", t))
 
 
-def _stage_mentions_sensitive(toks: list[str]) -> bool:
-    return any(_is_sensitive_path(t) for t in toks)
+def _stage_is_keyname_grep(toks: list[str], *, allow_nonprinting: bool = False) -> bool:
+    """Recognize only ``grep [output flags] KEYNAME_RE FILE...``.
 
-
-def _stage_is_grep(toks: list[str]) -> bool:
-    return _stage_head(toks) in GREP_VERBS
-
-
-def _stage_is_keyname_grep(toks: list[str]) -> bool:
-    if _stage_head(toks) not in GREP_VERBS:
-        return False
-    if "o" not in _short_flags(toks):
-        return False
-    return any(_token_matches_keyname_pattern(t) for t in toks)
-
-
-def _stage_is_cut_field1(toks: list[str]) -> bool:
+    The key-name expression must be the pattern operand, not an additional
+    filename. Options taking separate arguments (notably ``-e`` and ``-f``)
+    are outside this deliberately small sanctioned grammar.
+    """
     idx = _stage_head_index(toks)
-    if idx is None or toks[idx].rsplit("/", 1)[-1] != "cut":
+    verb = _stage_head(toks)
+    if idx is None or verb not in GREP_VERBS:
         return False
+    long_flags = {
+        "--only-matching": "o", "--extended-regexp": "E", "--ignore-case": "i",
+        "--fixed-strings": "F", "--count": "c", "--quiet": "q",
+        "--files-with-matches": "l", "--files-without-match": "L",
+    }
+    flags: set[str] = set()
     args = toks[idx + 1:]
-    delim = field = False
     i = 0
-    while i < len(args):
-        a = args[i]
-        if a in ("-d", "--delimiter"):
-            if i + 1 < len(args) and args[i + 1] == "=":
-                delim = True
-            i += 2
-            continue
-        if a in ("-f", "--fields"):
-            if i + 1 < len(args) and args[i + 1] == "1":
-                field = True
-            i += 2
-            continue
-        if a.startswith("--delimiter="):
-            if a.split("=", 1)[1] == "=":
-                delim = True
+    while i < len(args) and args[i].startswith("-"):
+        arg = args[i]
+        if arg == "--":
             i += 1
-            continue
-        if a.startswith("--fields="):
-            if a.split("=", 1)[1] == "1":
-                field = True
-            i += 1
-            continue
-        if a.startswith("-d") and len(a) > 2:
-            if a[2:] == "=":
-                delim = True
-            i += 1
-            continue
-        if a.startswith("-f") and len(a) > 2:
-            if a[2:] == "1":
-                field = True
-            i += 1
-            continue
-        if a == "-s":
-            i += 1
-            continue
+            break
+        if arg.startswith("--"):
+            if arg not in long_flags:
+                return False
+            flags.add(long_flags[arg])
+        elif re.fullmatch(r"-[oEiFcqlL]+", arg) and ("L" not in arg or verb == "grep"):
+            flags.update(arg[1:])
+        else:
+            return False
+        i += 1
+    if i >= len(args) or args[i].startswith("-"):
         return False
-    return delim and field
+    files = args[i + 1:]
+    if files[:1] == ["--"]:
+        files = files[1:]
+    if any(file.startswith("-") for file in files):
+        return False
+    if allow_nonprinting and flags & {"c", "q", "l", "L"}:
+        return True
+    return "o" in flags and bool(files) and _token_matches_keyname_pattern(args[i])
 
 
 def _stage_is_sort_unique(toks: list[str]) -> bool:
@@ -744,18 +841,7 @@ def _stage_is_sort_unique(toks: list[str]) -> bool:
     if idx is None or toks[idx].rsplit("/", 1)[-1] != "sort":
         return False
     args = toks[idx + 1:]
-    if not args:
-        return False
-    saw_u = False
-    for a in args:
-        if a in ("-u", "--unique"):
-            saw_u = True
-            continue
-        if a.startswith("-") and not a.startswith("--") and "u" in a[1:]:
-            saw_u = True
-            continue
-        return False
-    return saw_u
+    return bool(args) and all(arg in {"-u", "--unique"} for arg in args)
 
 
 def _is_blessed_keyname_pipeline(command: str) -> bool:
@@ -765,10 +851,6 @@ def _is_blessed_keyname_pipeline(command: str) -> bool:
     if len(stages) < 2:
         return False
     final = stages[-1]
-    if _stage_mentions_sensitive(final):
-        return False
-    if _stage_is_cut_field1(final):
-        return all(_stage_is_grep(s) for s in stages[:-1])
     if _stage_is_sort_unique(final):
         return all(_stage_is_keyname_grep(s) for s in stages[:-1])
     return False
@@ -778,10 +860,9 @@ def _is_blessed_keyname_shell(command: str) -> bool:
     """Allow only non-printing / key-name-only grep style reads.
 
     - ``grep/rg -c|-q|-l|-L`` (count / boolean / filename output): any pattern.
-    - ``grep/rg -o`` with a key-name-class regex (``^[A-Za-z0-9_]+=``).
-    - ``... | cut -d= -f1`` where inputs are grep stages.
+    - ``grep/rg -o`` with the key-name regex as its actual pattern operand.
     - ``grep -oE '^[A-Za-z0-9_]+=' FILE | sort -u``.
-    sed/awk/tee stages and redirections are never blessed.
+    Other pipelines, including ``cut``, and redirections are never blessed.
     """
     if not command.strip():
         return False
@@ -791,14 +872,7 @@ def _is_blessed_keyname_shell(command: str) -> bool:
     if re.search(r"(?i)Select-String", command):
         return False
     if _is_single_command(command):
-        flags = _short_flags(tokens)
-        if flags & {"c", "q", "l", "L"}:
-            return True
-        if "o" in flags and any(
-            _token_matches_keyname_pattern(t) for t in tokens
-        ):
-            return True
-        return False
+        return _stage_is_keyname_grep(tokens, allow_nonprinting=True)
     return _is_blessed_keyname_pipeline(command)
 
 
@@ -810,11 +884,13 @@ def _invokes_verb(command: str, verbs: set[str]) -> bool:
     return False
 
 
-def _command_mentions_sensitive(command: str) -> bool:
-    for tok in re.findall(r"[^\s\"';|&<>]+", command):
-        if ":" in tok and _is_sensitive_path(tok.split(":", 1)[-1]):
+def _command_mentions_sensitive(command: str, payload: dict | None = None) -> bool:
+    tokens = set(_shell_tokens(command))
+    tokens.update(re.findall(r"[^\s\"';|&<>]+", command))
+    for tok in tokens:
+        if ":" in tok and _is_sensitive_path_in_context(tok.split(":", 1)[-1], payload):
             return True
-        if _is_sensitive_path(tok):
+        if _is_sensitive_path_in_context(tok, payload):
             return True
     return False
 
@@ -831,92 +907,24 @@ def _redirect_reads_sensitive(command: str) -> bool:
     return False
 
 
-def _sed_scripts(args: list[str]) -> list[str] | None:
-    scripts: list[str] = []
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a in ("-e", "--expression"):
-            if i + 1 < len(args):
-                scripts.append(args[i + 1])
-                i += 2
-                continue
-            return None
-        if a.startswith("--expression="):
-            scripts.append(a.split("=", 1)[1])
-            i += 1
-            continue
-        if a.startswith("-"):
-            i += 1
-            continue
-        scripts.append(a)
-        break
-    return scripts or None
-
-
-def _invokes_inplace_safe_sed(command: str) -> bool:
-    """True for ``sed -i`` whose script has no p/w/e/r command (unsure -> False)."""
-    for stage in _pipeline_stages(command):
-        if _stage_head(stage) != "sed":
-            continue
-        idx = _stage_head_index(stage)
-        assert idx is not None
-        args = stage[idx + 1:]
-        if not any(
-            a == "-i" or a.startswith("-i") or a == "--in-place" for a in args
-        ):
-            return False
-        scripts = _sed_scripts(args)
-        if scripts is None:
-            return False
-        for script in scripts:
-            if re.search(r"(?<![A-Za-z])[0-9$,]*[pwer](?![A-Za-z])", script):
-                return False
-        return True
-    return False
-
-
-def _gate_active() -> bool:
-    return os.environ.get("GUARD_REDACT_ACTIVE", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-
-
-def _relaxable_mention(command: str) -> bool:
-    """Mentions the redaction gate excuses — never content-producing reads.
-
-    Key-name-only greps are handled earlier by ``_is_blessed_keyname_shell``
-    (``blessed_allow``). Any other grep/ripgrep that touches a credential
-    path stays denied: its output would carry secret *values*, and output
-    masking is best-effort only (encodings like base64-of-a-line or ``rev``
-    defeat plain-text scrubbing). The path block — not the scrubber — is
-    the security boundary.
-    """
-    if _invokes_verb(command, {".", "source"}):
-        return True
-    if _invokes_inplace_safe_sed(command):
-        return True
-    if _invokes_verb(command, {"cp", "mv", "chmod", "touch", "rm", "mkdir"}):
-        return True
-    return False
-
-
 def _is_filename_inventory(command: str) -> bool:
     """Recognize simple ripgrep file inventories with literal exclude globs."""
     if not command.startswith("rg ") or re.search(r"[$\x60;&|<>\\(){}\r\n]", command):
         return False
     try:
-        head, mode, *args = shlex.split(command)
+        args = iter(shlex.split(command))
     except ValueError:
         return False
-    if (head, mode) != ("rg", "--files"):
+    if next(args, None) != "rg":
         return False
-    args = iter(args)
+    inventory_flags = {"--hidden", "--no-config"}
+    mode = next(args, None)
+    while mode in inventory_flags:
+        mode = next(args, None)
+    if mode != "--files":
+        return False
     for arg in args:
-        if arg in {"--hidden", "--no-config"}:
+        if arg in inventory_flags:
             continue
         if arg in {"-g", "--glob"}:
             if re.fullmatch(r"![a-zA-Z0-9_./*?-]+", next(args, "")) is None:
@@ -929,7 +937,7 @@ def _is_filename_inventory(command: str) -> bool:
     return True
 
 
-def _classify_command(command: str) -> tuple[bool, str | None]:
+def _classify_command(command: str, payload: dict | None = None) -> tuple[bool, str | None]:
     """Return ``(blocked, rule)`` for a shell command."""
     if not command.strip():
         return False, None
@@ -940,7 +948,7 @@ def _classify_command(command: str) -> tuple[bool, str | None]:
     if ENV_DUMP_RE.search(command):
         return True, "env_dump"
 
-    if not _command_mentions_sensitive(command):
+    if not _command_mentions_sensitive(command, payload):
         if re.search(
             r"(?i)\b(type|cat|Get-Content|gc|more|less|head|tail)\b\s+[\"']?[^\s\"']*\.env(?!\.example\b)",
             command,
@@ -956,18 +964,9 @@ def _classify_command(command: str) -> tuple[bool, str | None]:
     if re.search(r"(?i)\b(?:ssh|scp|rsync)\b", command):
         return True, "remote_mention"
 
-    if _gate_active():
-        if _relaxable_mention(command):
-            return False, "gate_relaxed"
-        return True, "command_mention"
-
-    # Gate off: any mention of a local credential path is refused.
-    if re.search(r"(?i)\b(grep|rg|ripgrep|Select-String)\b", command):
-        return True, "command_mention"
-    if DUMP_VERBS.search(command) or re.search(
-        r"(?i)\b(open|ReadAllText|Get-Content|type|cat|read_text)\b", command
-    ):
-        return True, "command_mention"
+    # Output masking is only a backstop. Every other command mentioning a
+    # credential path is denied, including compound commands and file
+    # operations that could move the value source out of the redactor's view.
     return True, "command_mention"
 
 
@@ -976,11 +975,12 @@ def _command_targets_sensitive(command: str) -> bool:
     return _classify_command(command)[0]
 
 
-def _deny() -> dict:
+def _deny(reason: str | None = None) -> dict:
+    search_denial = reason in {"search_tree", "sensitive_glob"}
     return {
         "permission": "deny",
-        "user_message": USER_MSG,
-        "agent_message": AGENT_MSG,
+        "user_message": SEARCH_USER_MSG if search_denial else USER_MSG,
+        "agent_message": SEARCH_AGENT_MSG if search_denial else AGENT_MSG,
     }
 
 
@@ -996,40 +996,49 @@ def _decide(payload: dict) -> tuple[dict, str | None]:
     """Return ``(decision, rule)`` where rule describes the fired policy."""
     tool = _tool_name(payload)
 
+    tool_input = _tool_input_dict(payload.get("tool_input"))
     for p in _paths_from_payload(payload):
-        if _is_sensitive_path(p):
-            return _deny(), "path_read"
+        if _is_sensitive_path_in_context(p, payload):
+            # Some adapters expose a search filter as a path-like nested
+            # string. Keep the original path_read audit rule, but give a
+            # useful file-filter retry when that exact string is the filter.
+            if tool.lower() in {"grep", "glob", "ripgrep"}:
+                fields = ("include", "glob", "glob_pattern", "globPattern")
+                if tool.lower() == "glob":
+                    fields += ("pattern",)
+                if any(p == tool_input.get(field) for field in fields):
+                    return _deny("sensitive_glob"), "path_read"
+            return _deny("path_read"), "path_read"
 
     # Glob/Grep of credential files by pattern even when path is a directory.
-    tool_input = _tool_input_dict(payload.get("tool_input"))
     for key in ("glob_pattern", "glob", "pattern"):
         v = tool_input.get(key)
         if isinstance(v, str) and _is_sensitive_glob(v) and key != "pattern":
-            return _deny(), "sensitive_glob"
+            return _deny("sensitive_glob"), "sensitive_glob"
 
     rule = _search_hits_sensitive(payload, tool)
     if rule:
-        return _deny(), rule
+        return _deny(rule), rule
 
     attachments = payload.get("attachments")
     if isinstance(attachments, list):
         for att in attachments:
             if isinstance(att, dict) and _is_sensitive_path(att.get("file_path")):
-                return _deny(), "path_read"
+                return _deny("path_read"), "path_read"
 
     command = _command_from_payload(payload)
     if command:
-        blocked, crule = _classify_command(command)
+        blocked, crule = _classify_command(command, payload)
         if blocked:
-            return _deny(), crule
+            return _deny(crule), crule
         if crule:
             rule = crule
 
     prompt_files = payload.get("files") or payload.get("file_paths")
     if isinstance(prompt_files, list):
         for p in prompt_files:
-            if isinstance(p, str) and _is_sensitive_path(p):
-                return _deny(), "path_read"
+            if isinstance(p, str) and _is_sensitive_path_in_context(p, payload):
+                return _deny("path_read"), "path_read"
 
     return _allow(), rule
 
@@ -1107,6 +1116,17 @@ def _is_secret_key(key: str) -> bool:
     return bool(SECRET_KEY_RE.search(key or ""))
 
 
+def _is_plain_path(value: str) -> bool:
+    """True for a filesystem path. A path is not itself a credential.
+
+    ``PWD`` and ``OLDPWD`` are long paths whose names also contain ``pwd``,
+    so without this check every ``pwd`` result is treated as a leaked secret.
+    """
+    if value.startswith(("~/", "/", "./", "../")):
+        return True
+    return len(value) >= 3 and value[0].isalpha() and value[1] == ":" and value[2] in "\\/"
+
+
 def _looks_secret(value: str) -> bool:
     """True when the value itself looks like a secret, whatever the key.
 
@@ -1114,6 +1134,8 @@ def _looks_secret(value: str) -> bool:
     ``example-chat-model``, ``http://host:port/v1`` URLs, file paths) is
     left readable instead of masked to ``***`` everywhere.
     """
+    if _is_plain_path(value):
+        return False
     if len(value) >= 32:
         return True
     # URL with embedded credentials: scheme://user:pass@host
@@ -1156,147 +1178,58 @@ def _scavenge_dir(root: str, out: set[str], deadline: float) -> None:
                 return
             if not _name_is_sensitive(fn, parent):
                 continue
-            path = os.path.join(dirpath, fn)
-            try:
-                if os.path.islink(path):
-                    continue
-                if os.path.getsize(path) > REDACT_MAX_FILE_BYTES:
-                    continue
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    content = fh.read()
-            except OSError:
-                continue
-            for line in content.splitlines():
-                m = _KV_LINE_RE.match(line)
-                if not m:
-                    continue
-                key = m.group(1)
-                value = _clean_value(m.group(2))
-                # Only secret-shaped entries are scrubbed: masking every
-                # KEY=value (model ids, local URLs, paths) trains agents to
-                # reach for encoding bypasses for plain config. The path
-                # block — not this scrubber — is the security boundary.
-                if _keep_value(value) and (
-                    _is_secret_key(key) or _looks_secret(value)
-                ):
-                    out.add(value)
+            # Only secret-shaped entries are scrubbed: masking every
+            # KEY=value (model ids, local URLs, paths) trains agents to
+            # reach for encoding bypasses for plain config. The path
+            # block — not this scrubber — is the security boundary.
+            _absorb_kv_file(os.path.join(dirpath, fn), out)
 
 
-# Cache scavenged redaction values within one process. The fingerprint walk
-# only stats sensitive basenames (no content reads, no symlink resolution),
-# so repeat --redact calls on an unchanged tree skip the expensive scan.
-# Bypass with CREDENTIAL_GUARD_NO_CACHE=1 (used by tests that mutate files).
-_REDACT_CACHE: dict[tuple[str, str], tuple[tuple, frozenset[str]]] = {}
-_REDACT_CACHE_MAX = 64
+# Each hook is a fresh process, so an in-memory value cache cannot hit.
+# CREDENTIAL_GUARD_NO_CACHE remains an accepted legacy no-op.
 
 
-def _values_file_signature(path: str) -> tuple[int, int] | None:
+def _absorb_kv_file(path: str, out: set[str]) -> None:
     try:
-        stat = os.stat(path)
+        if os.path.islink(path) or not os.path.isfile(path):
+            return
+        if os.path.getsize(path) > REDACT_MAX_FILE_BYTES:
+            return
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
     except OSError:
-        return None
-    return (stat.st_size, stat.st_mtime_ns)
-
-
-def _sensitive_files_fingerprint(root: str, deadline: float) -> tuple | None:
-    """Cheap fingerprint of sensitive files under ``root``.
-
-    Returns a sorted tuple of ``(relpath, size, mtime_ns)`` entries, or
-    ``None`` when the walk exceeds ``deadline`` (caller must not cache).
-    """
-    if not os.path.isdir(root):
-        return ()
-    root_abs = os.path.abspath(root)
-    entries: list[tuple[str, int, int]] = []
-    pending = [root_abs]
-    while pending:
-        if time.monotonic() > deadline:
-            return None
-        directory = pending.pop()
-        try:
-            with os.scandir(directory) as it:
-                children = list(it)
-        except OSError:
+        return
+    for line in content.splitlines():
+        m = _KV_LINE_RE.match(line)
+        if not m:
             continue
-        try:
-            depth = os.path.relpath(directory, root_abs).count(os.sep)
-        except ValueError:
-            depth = 0
-        if depth >= REDACT_MAX_DEPTH:
-            continue
-        parent = os.path.basename(directory)
-        for entry in children:
-            if time.monotonic() > deadline:
-                return None
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    if entry.name not in SKIP_WALK_DIRS:
-                        pending.append(entry.path)
-                    continue
-            except OSError:
-                continue
-            if not _name_is_sensitive(entry.name, parent):
-                continue
-            try:
-                stat = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            try:
-                rel = os.path.relpath(entry.path, root_abs)
-            except ValueError:
-                rel = entry.path
-            entries.append((rel, stat.st_size, stat.st_mtime_ns))
-    entries.sort()
-    return tuple(entries)
+        key = m.group(1)
+        value = _clean_value(m.group(2))
+        if _keep_value(value) and (_is_secret_key(key) or _looks_secret(value)):
+            out.add(value)
 
 
 def _collect_secret_values(cwd: str | None, values_file: str | None) -> set[str]:
-    if os.environ.get("CREDENTIAL_GUARD_NO_CACHE") == "1":
-        values: set[str] = set()
-        deadline = time.monotonic() + REDACT_WALK_BUDGET_S
-        if isinstance(cwd, str) and cwd:
-            _scavenge_dir(cwd, values, deadline)
-        if values_file:
-            with open(values_file, "r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    value = line.rstrip("\n")
-                    if _keep_value(value):
-                        values.add(value)
-        return values
-    # Opt-out for latency-sensitive setups with an explicit values file:
-    # CREDENTIAL_GUARD_PROJECT_SCAN=0 skips the project-tree scan and uses
-    # only values from --values-file. Default scans the project (back-compat).
-    if os.environ.get("CREDENTIAL_GUARD_PROJECT_SCAN") == "0":
-        cwd_abs = ""
-    else:
-        cwd_abs = os.path.abspath(cwd) if isinstance(cwd, str) and cwd else ""
-    vf_abs = os.path.abspath(values_file) if values_file else ""
-    key = (cwd_abs, vf_abs)
-    fingerprint_deadline = time.monotonic() + REDACT_WALK_BUDGET_S
-    fingerprint = (
-        _sensitive_files_fingerprint(cwd_abs, fingerprint_deadline)
-        if cwd_abs
-        else ()
-    )
-    vf_sig = _values_file_signature(vf_abs) if vf_abs else None
-    if fingerprint is not None:
-        cached = _REDACT_CACHE.get(key)
-        if cached is not None and cached[0] == (fingerprint, vf_sig):
-            return set(cached[1])
-    values = set()
+    scan_project = os.environ.get("CREDENTIAL_GUARD_PROJECT_SCAN") != "0"
+    if not scan_project and not values_file:
+        raise ValueError(
+            "CREDENTIAL_GUARD_PROJECT_SCAN=0 requires an explicit values file"
+        )
+    values: set[str] = set()
     deadline = time.monotonic() + REDACT_WALK_BUDGET_S
-    if cwd_abs:
-        _scavenge_dir(cwd_abs, values, deadline)
-    if vf_abs:
-        with open(vf_abs, "r", encoding="utf-8", errors="replace") as fh:
+    if scan_project and isinstance(cwd, str) and cwd:
+        _scavenge_dir(os.path.abspath(cwd), values, deadline)
+    if values_file:
+        with open(os.path.abspath(values_file), "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 value = line.rstrip("\n")
                 if _keep_value(value):
                     values.add(value)
-    if fingerprint is not None:
-        if len(_REDACT_CACHE) >= _REDACT_CACHE_MAX:
-            _REDACT_CACHE.pop(next(iter(_REDACT_CACHE)))
-        _REDACT_CACHE[key] = ((fingerprint, vf_sig), frozenset(values))
+    # Environment values are never cached or persisted. Keep this collection
+    # consistent with Codex's post-tool withholding policy.
+    for name, value in os.environ.items():
+        if _is_secret_key(name) and _keep_value(value) and _looks_secret(value):
+            values.add(value)
     return values
 
 

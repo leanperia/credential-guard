@@ -1,0 +1,7 @@
+{
+  "name": "credential-guard-replay",
+  "private": true,
+  "dependencies": {
+    "@opencode-ai/plugin": "1.19.6"
+  }
+}

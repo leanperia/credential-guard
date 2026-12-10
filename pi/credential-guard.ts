@@ -1,18 +1,34 @@
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
+import { basename, dirname, resolve } from "node:path"
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 
 const GUARD = fileURLToPath(new URL("../credential_guard.py", import.meta.url))
 const PYTHON = "python3"
-const MSG =
-  "Credential guard blocked this action. Do not read, search, or print " +
-  "credential files (.env*, *credentials*.json, *secrets*.json, *.pem/*.key). " +
-  "Key names only via SHELL: grep -oE '^[A-Za-z0-9_]+=' FILE | sort -u"
+const CHECK_FAILED =
+  "Credential guard blocked this action because the policy check failed. " +
+  "Check that Python 3 and the policy engine are available."
 
 const DECIDE_TIMEOUT_MS = 10_000
 const REDACT_TIMEOUT_MS = 15_000
 const REDACT_MAX_BUFFER = 64 * 1024 * 1024
 const WITHHELD = "[redaction-failed: output withheld]"
+
+// Ripgrep enables hidden files in Pi. A positive source glob such as *.txt
+// would otherwise include .env.txt; exclude hidden basenames while retaining
+// the ordinary source search. The shared engine still rejects unsafe globs.
+function excludeHiddenBasenames(pattern: string): string {
+  const slash = pattern.lastIndexOf("/")
+  const base = pattern.slice(slash + 1)
+  if (pattern.startsWith("!") || base.startsWith("!")) return pattern
+  const replacement = base === "*" ? "[!.]*" : base.startsWith("*.") ? `[!.]${base}` : base
+  return replacement === base ? pattern : `${pattern.slice(0, slash + 1)}${replacement}`
+}
+
+function scopeSearchInput(tool: string, input: Record<string, unknown>): void {
+  const key = tool === "grep" ? "glob" : tool === "find" ? "pattern" : undefined
+  if (key && typeof input[key] === "string") input[key] = excludeHiddenBasenames(input[key])
+}
 
 type ToolResult = {
   content?: unknown
@@ -75,6 +91,15 @@ function runGuard(
       clearTimeout(timer)
       finish(code)
     })
+    child.stdin.on("error", () => {
+      try {
+        child.kill("SIGKILL")
+      } catch {
+        // Already exited; the result is still a failed guard invocation.
+      }
+      clearTimeout(timer)
+      finish(null)
+    })
     try {
       child.stdin.write(input)
       child.stdin.end()
@@ -85,7 +110,30 @@ function runGuard(
   })
 }
 
-async function allows(tool: string, input: Record<string, unknown>, cwd: string): Promise<boolean> {
+type AgentDirectoryContext = {
+  cwd: string
+  sessionManager?: { getSessionDir?: () => string }
+}
+
+function activeAgentDirectory(ctx: AgentDirectoryContext): string | undefined {
+  if (process.env.PI_CODING_AGENT_DIR) return process.env.PI_CODING_AGENT_DIR
+  const sessionDir = ctx.sessionManager?.getSessionDir?.()
+  if (!sessionDir) return undefined
+  // createAgentSession({agentDir}) does not set the CLI environment variable.
+  // Recover the directory only from Pi's exact default session-path layout.
+  const encodedCwd = `--${resolve(ctx.cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`
+  if (basename(sessionDir) !== encodedCwd || basename(dirname(sessionDir)) !== "sessions") {
+    return undefined
+  }
+  return dirname(dirname(sessionDir))
+}
+
+async function denialReason(
+  tool: string,
+  input: Record<string, unknown>,
+  cwd: string,
+  agentDir?: string,
+): Promise<string | undefined> {
   const toolInput = input ?? {}
   const hook: Record<string, unknown> = {
     hook_event_name: "tool_call",
@@ -105,14 +153,24 @@ async function allows(tool: string, input: Record<string, unknown>, cwd: string)
     timeoutMs: DECIDE_TIMEOUT_MS,
     maxBuffer: 1024 * 1024,
     cwd,
-    env: { ...process.env, GUARD_REDACT_ACTIVE: "1" },
+    env: {
+      ...process.env,
+      ...(agentDir ? { PI_CODING_AGENT_DIR: agentDir } : {}),
+    },
   })
-  if (proc.status !== 0) return false
   try {
-    return JSON.parse(proc.stdout)?.permission === "allow"
+    const decision = JSON.parse(proc.stdout)
+    if (proc.status === 0 && decision?.permission === "allow") return undefined
+    if (
+      proc.status === 2 && decision?.permission === "deny" &&
+      typeof decision.agent_message === "string" && decision.agent_message.trim()
+    ) {
+      return decision.agent_message
+    }
   } catch {
-    return false
+    // Incomplete output or a failed engine must block the action.
   }
+  return CHECK_FAILED
 }
 
 // Redact every model-facing tool-result field in one engine invocation. Pi
@@ -156,9 +214,9 @@ async function redact(result: ToolResult, cwd: string): Promise<ToolResult> {
 export default function CredentialGuard(pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     const input = (event.input || {}) as Record<string, unknown>
-    if (!(await allows(event.toolName, input, ctx.cwd))) {
-      return { block: true, reason: MSG }
-    }
+    scopeSearchInput(event.toolName, input)
+    const reason = await denialReason(event.toolName, input, ctx.cwd, activeAgentDirectory(ctx))
+    if (reason) return { block: true, reason }
   })
 
   pi.on("tool_result", async (event, ctx) => {

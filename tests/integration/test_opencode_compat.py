@@ -1,10 +1,8 @@
-"""OpenCode compatibility record: which plugin API the guard targets.
+"""OpenCode version and static API declaration checks.
 
-The guard implements the OpenCode 1.x plugin API (``tool.execute.before`` /
-``tool.execute.after``). OpenCode 2 uses a newer plugin API and needs its own
-check. This test records the installed CLI version and statically asserts the
-guard still speaks the 1.x API, so a major-version upgrade fails loudly here
-instead of silently unloading the guard.
+These are not behavioral compatibility tests and cannot detect every 1.x hook
+contract change. ``test_opencode_live.py`` is the behavioral check for the
+supported host; this module only records the major version and declarations.
 """
 
 import pathlib
@@ -19,16 +17,15 @@ OPENCODE = shutil.which("opencode")
 
 
 class OpenCodeCompatTest(unittest.TestCase):
-    def test_plugin_targets_v1_api(self):
+    def test_plugin_declares_v1_hook_names(self):
         text = PLUGIN.read_text()
         self.assertIn("tool.execute.before", text)
         self.assertIn("tool.execute.after", text)
-        # OpenCode 2 renamed these hooks; if both APIs appear, the compat
-        # story needs an update, not a silent pass.
+        # A major-version change requires a new behavioral compatibility pass.
         self.assertNotIn("tool.execute.v2", text)
 
     @unittest.skipUnless(OPENCODE, "opencode is not on PATH")
-    def test_installed_version_is_recorded(self):
+    def test_installed_major_version_is_supported(self):
         result = subprocess.run([OPENCODE, "--version"], text=True,
                                 capture_output=True, timeout=15)
         version = (result.stdout + result.stderr).strip()

@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -13,10 +14,26 @@ import credential_guard as guard
 
 
 class CredentialGuardRegressions(unittest.TestCase):
+    def test_key_name_pipeline_requires_a_read_only_sort(self):
+        grep = "grep -oE '^[A-Za-z0-9_]+=' .env"
+        self.assertEqual(guard.decide({"command": f"{grep} | sort --unique"})["permission"], "allow")
+        for sort in ("sort -uo", "sort --unique --output=names.txt"):
+            with self.subTest(sort=sort):
+                self.assertEqual(guard.decide({"command": f"{grep} | {sort}"})["permission"], "deny")
+
     def test_metadata_only_inventory(self):
-        command = "rg --files --hidden -g '!.env*' -g '!*.pem' -g '!*.key' ."
-        self.assertEqual(guard.decide({"command": command})["permission"], "allow")
+        for options in (
+            "--files --hidden",
+            "--hidden --files",
+            "--no-config --files --hidden",
+            "--no-config --hidden --files",
+        ):
+            with self.subTest(options=options):
+                command = f"rg {options} -g '!.env*' -g '!*.pem' -g '!*.key' ."
+                self.assertEqual(guard.decide({"command": command})["permission"], "allow")
         self.assertEqual(guard.decide({"command": "rg --files fixture.pem"})["permission"], "deny")
+        self.assertEqual(guard.decide({"command": "rg --hidden --files fixture.pem"})["permission"], "deny")
+        self.assertEqual(guard.decide({"command": "rg --hidden KEY fixture.pem"})["permission"], "deny")
         self.assertEqual(guard.decide({"command": "cat fixture.pem"})["permission"], "deny")
 
     def test_text_filter_allows_benign_search_but_credential_filter_stays_blocked(self):
@@ -24,6 +41,7 @@ class CredentialGuardRegressions(unittest.TestCase):
             project = Path(temp)
             (project / "notes.txt").write_text("ordinary engineering note\n")
             (project / ".env").write_text("DEMO_TOKEN=synthetic-search-value\n")
+            (project / ".env.txt").write_text("DEMO_TOKEN=synthetic-hidden-overlap\n")
             base = {
                 "tool_name": "grep",
                 "cwd": str(project),
@@ -31,14 +49,33 @@ class CredentialGuardRegressions(unittest.TestCase):
             }
             text_search = {
                 **base,
-                "tool_input": {**base["tool_input"], "include": "*.txt"},
+                "tool_input": {**base["tool_input"], "include": "[!.]*.txt"},
             }
             credential_search = {
                 **base,
                 "tool_input": {**base["tool_input"], "include": ".env*"},
             }
+            hidden_overlap = {
+                **base,
+                "tool_input": {**base["tool_input"], "include": "*.txt"},
+            }
             self.assertEqual(guard.decide(text_search)["permission"], "allow")
+            negated_search = {
+                **base,
+                "tool_input": {**base["tool_input"], "include": "!*.txt"},
+            }
+            self.assertEqual(guard.decide(hidden_overlap)["permission"], "deny")
+            self.assertEqual(guard.decide(negated_search)["permission"], "deny")
+            qualified_negation = {
+                **base,
+                "tool_input": {**base["tool_input"], "include": "!src/[!.]*.txt"},
+            }
+            self.assertEqual(guard.decide(qualified_negation)["permission"], "deny")
             self.assertEqual(guard.decide(credential_search)["permission"], "deny")
+            default_root = {
+                **base, "tool_input": {"pattern": "ordinary", "glob": "*.txt"},
+            }
+            self.assertEqual(guard.decide(default_root)["permission"], "deny")
 
     def test_tree_check_finds_protected_entries_and_symlinks(self):
         with TemporaryDirectory() as temp:
@@ -98,25 +135,62 @@ class CredentialGuardRegressions(unittest.TestCase):
                 },
             )
 
-    def test_redaction_cache_hits_and_invalidates(self):
+    def test_profile_stores_and_values_file_are_scoped_sensitive_paths(self):
         with TemporaryDirectory() as temp:
-            project = Path(temp)
-            (project / ".env").write_text("DEMO_TOKEN=synthetic-cache-aaa111\n")
-            guard._REDACT_CACHE.clear()
-            first = guard._collect_secret_values(str(project), None)
-            self.assertIn("synthetic-cache-aaa111", first)
-            # Second call on the unchanged tree is served from cache.
-            second = guard._collect_secret_values(str(project), None)
-            self.assertEqual(first, second)
-            self.assertTrue(guard._REDACT_CACHE)
-            # New content changes size/mtime, so the fingerprint invalidates.
-            (project / ".env").write_text("DEMO_TOKEN=synthetic-cache-bbb222\n")
-            third = guard._collect_secret_values(str(project), None)
-            self.assertIn("synthetic-cache-bbb222", third)
-            self.assertNotIn("synthetic-cache-aaa111", third)
-            guard._REDACT_CACHE.clear()
+            root = Path(temp)
+            home = root / "home"
+            project = root / "project"
+            agent = root / "custom-agent"
+            values_file = root / "configured values.txt"
+            project.mkdir(parents=True)
+            agent.mkdir()
+            values_file.write_text("synthetic-values-file-444\n")
+            sensitive = [
+                home / ".pi" / "agent" / "auth.json",
+                home / ".pi" / "agent" / "mcp-auth.json",
+                agent / "auth.json",
+                agent / "mcp-auth.json",
+                root / "xdg-config" / "opencode" / "auth.json",
+                root / "xdg-data" / "opencode" / "auth.json",
+                values_file,
+            ]
+            env = {
+                "HOME": str(home),
+                "PI_CODING_AGENT_DIR": str(agent),
+                "XDG_CONFIG_HOME": str(root / "xdg-config"),
+                "XDG_DATA_HOME": str(root / "xdg-data"),
+                "CREDENTIAL_GUARD_VALUES_FILE": str(values_file),
+            }
+            with patch.dict("os.environ", env, clear=True):
+                self.assertEqual(guard.decide({
+                    "tool_name": "bash", "command": f"cat {shlex.quote(str(values_file))}",
+                    "cwd": str(project),
+                })["permission"], "deny")
+                for path in sensitive:
+                    with self.subTest(path=path):
+                        decision = guard.decide({
+                            "tool_name": "read", "tool_input": {"path": str(path)},
+                            "cwd": str(project),
+                        })
+                        self.assertEqual(decision["permission"], "deny")
+                for name in ("auth.json", "mcp-auth.json", "other-values.txt"):
+                    decision = guard.decide({
+                        "tool_name": "read", "tool_input": {"path": str(project / name)},
+                        "cwd": str(project),
+                    })
+                    self.assertEqual(decision["permission"], "allow")
 
-    def test_project_scan_opt_out_uses_values_file_only(self):
+    def test_environment_secret_is_redacted(self):
+        with TemporaryDirectory() as temp:
+            marker = "syntheticEnvironmentOnly92731"
+            result = subprocess.run(
+                [sys.executable, guard.__file__, "--redact", "--cwd", temp],
+                input=f"before {marker} after", text=True, capture_output=True,
+                env={"HOME": temp, "FIXTURE_API_TOKEN": marker}, check=True,
+            )
+            self.assertEqual(result.stdout, "before *** after")
+
+    def test_project_scan_opt_out_requires_values_file_and_no_cache_respects_it(self):
         with TemporaryDirectory() as temp:
             project = Path(temp)
             project_value = "synthetic-project-scan-333"
@@ -124,12 +198,107 @@ class CredentialGuardRegressions(unittest.TestCase):
             (project / ".env").write_text(f"DEMO_TOKEN={project_value}\n")
             values_file = project / "values.txt"
             values_file.write_text(f"{file_value}\n")
-            text = f"{project_value} {file_value}"
-            with patch.dict("os.environ", {"CREDENTIAL_GUARD_PROJECT_SCAN": "0"}):
-                values = guard._collect_secret_values(str(project), str(values_file))
-            self.assertNotIn(project_value, values)
-            self.assertIn(file_value, values)
-            guard._REDACT_CACHE.clear()
+            base = [sys.executable, guard.__file__, "--redact", "--cwd", str(project)]
+            without_file = subprocess.run(
+                base, input=project_value, text=True, capture_output=True,
+                env={"CREDENTIAL_GUARD_PROJECT_SCAN": "0"},
+            )
+            self.assertEqual(without_file.returncode, 1)
+            self.assertNotIn(project_value, without_file.stdout)
+            self.assertIn("redaction-failed", without_file.stdout)
+            with_file = subprocess.run(
+                [*base, "--values-file", str(values_file)],
+                input=f"{project_value} {file_value}", text=True, capture_output=True,
+                env={
+                    "CREDENTIAL_GUARD_PROJECT_SCAN": "0",
+                    "CREDENTIAL_GUARD_NO_CACHE": "1",
+                }, check=True,
+            )
+            self.assertEqual(with_file.stdout, f"{project_value} ***")
+
+    def test_grep_content_pattern_is_not_treated_as_a_file_path(self):
+        with TemporaryDirectory() as temp:
+            project = Path(temp)
+            (project / "app.py").write_text('ENV_FILE = ".env"\n')
+            (project / ".env").write_text("DEMO_TOKEN=synthetic-value\n")
+            for text in (".env", "credentials.json", "id_rsa"):
+                with self.subTest(pattern=text):
+                    scoped = guard.decide({
+                        "tool_name": "grep",
+                        "cwd": str(project),
+                        "tool_input": {
+                            "path": str(project),
+                            "pattern": text,
+                            "include": "[!.]*.py",
+                        },
+                    })
+                    self.assertEqual(scoped["permission"], "allow")
+            # Broad grep still blocks with search guidance when .env exists.
+            broad = guard.decide({
+                "tool_name": "Grep",
+                "cwd": str(project),
+                "tool_input": {"path": str(project), "pattern": ".env"},
+            })
+            self.assertEqual(broad["permission"], "deny")
+            self.assertIn("[!.]*.py", broad["agent_message"])
+            # Direct path targeting .env and glob pattern targeting .env remain denied.
+            self.assertEqual(guard.decide({
+                "tool_name": "grep",
+                "cwd": str(project),
+                "tool_input": {"path": str(project / ".env"), "pattern": "DEMO", "include": "[!.]*.py"},
+            })["permission"], "deny")
+            self.assertEqual(guard.decide({
+                "tool_name": "glob",
+                "cwd": str(project),
+                "tool_input": {"path": str(project), "pattern": ".env"},
+            })["permission"], "deny")
+
+    def test_source_filter_still_blocks_configured_and_scoped_secret_paths(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            vault = root / "vault"
+            project = root / "project"
+            aws_dir = root / ".aws"
+            vault.mkdir()
+            project.mkdir()
+            aws_dir.mkdir()
+            values_file = vault / "values.txt"
+            values_file.write_text("synthetic-values-file-999\n")
+            (aws_dir / "credentials").write_text("[default]\naws_secret_access_key=synthetic\n")
+            (project / "notes.txt").write_text("harmless note\n")
+            env = {"HOME": str(root), "CREDENTIAL_GUARD_VALUES_FILE": str(values_file)}
+            with patch.dict("os.environ", env, clear=True):
+                # Searching the vault or an ancestor with a .txt filter reaches values.txt.
+                for target in (vault, root):
+                    for tool, key in (("grep", "include"), ("glob", "pattern")):
+                        with self.subTest(tool=tool, target=target.name):
+                            decision = guard.decide({
+                                "tool_name": tool,
+                                "cwd": str(project),
+                                "tool_input": {"path": str(target), "pattern": "synthetic", key: "[!.]*.txt"},
+                            })
+                            self.assertEqual(decision["permission"], "deny")
+                # Non-overlapping extension or sibling project stays allowed.
+                self.assertEqual(guard.decide({
+                    "tool_name": "grep",
+                    "cwd": str(project),
+                    "tool_input": {"path": str(vault), "pattern": "synthetic", "include": "[!.]*.py"},
+                })["permission"], "allow")
+                self.assertEqual(guard.decide({
+                    "tool_name": "grep",
+                    "cwd": str(project),
+                    "tool_input": {"path": str(project), "pattern": "harmless", "include": "[!.]*.txt"},
+                })["permission"], "allow")
+                # Scoped .aws/credentials cannot be searched via extension-less literal glob.
+                for target in (aws_dir, root):
+                    for tool, key in (("grep", "include"), ("glob", "pattern")):
+                        with self.subTest(scoped=tool, target=target.name):
+                            decision = guard.decide({
+                                "tool_name": tool,
+                                "cwd": str(project),
+                                "tool_input": {"path": str(target), "pattern": "secret", key: "credentials"},
+                            })
+                            self.assertEqual(decision["permission"], "deny")
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the Pi adapter")
     def test_pi_adapter_blocks_and_redacts(self):

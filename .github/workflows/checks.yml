@@ -1,0 +1,51 @@
+name: Linux checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ['3.11', '3.12']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Policy and regressions
+        run: |
+          python3 test_guard.py
+          python3 -m unittest -v test_regressions
+      - name: Adapter protocols and failure handling
+        run: |
+          python3 -m unittest discover -v -s tests
+          node --experimental-strip-types pi/credential-guard.test.mjs
+      - name: Ordinary tasks and synthetic redaction
+        run: python3 benchmarks/task_matrix.py --runs 1
+      - name: Native OpenCode 1.19.6 installation and replay
+        if: matrix.python == '3.12'
+        run: |
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y ripgrep
+          fi
+          bin_dir="$RUNNER_TEMP/opencode-1.19.6"
+          mkdir -p "$bin_dir"
+          curl --fail --location --silent --show-error --retry 2 --max-time 150 \
+            --output "$bin_dir/release.tgz" \
+            https://github.com/anomalyco/opencode/releases/download/v1.19.6/opencode-linux-x64.tar.gz
+          (cd "$bin_dir" && echo '47734e08968b30cc22a0bffb6d9feeed76ad4aa743213a12122040392d09a057  release.tgz' | sha256sum --check -)
+          tar -xzf "$bin_dir/release.tgz" -C "$bin_dir" opencode
+          npm ci --prefix tests/integration/opencode-deps --ignore-scripts --no-audit --no-fund
+          OPENCODE_BIN="$bin_dir/opencode" python3 -m tests.integration.test_opencode_live -v

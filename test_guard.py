@@ -61,6 +61,7 @@ def run_redact(
     cwd: Path | None = None,
     values_file: Path | None = None,
     home: Path | None = None,
+    extra_env: dict | None = None,
 ) -> tuple[int, str]:
     args = [PY, str(GUARD), "--redact"]
     if cwd is not None:
@@ -70,6 +71,8 @@ def run_redact(
     env = dict(os.environ)
     if home is not None:
         env["HOME"] = str(home)
+    if extra_env:
+        env.update(extra_env)
     p = subprocess.run(
         args, input=text.encode("utf-8"), capture_output=True, env=env
     )
@@ -233,12 +236,12 @@ def main() -> int:
             "tool_input": {
                 "path": str(DUMMY.parent),
                 "pattern": "credential_guard",
-                "glob": "*.md",
+                "glob": "[!.]*.md",
             },
         }
     )
     expect(
-        "preToolUse Grep of that directory with *.md glob is allowed",
+        "preToolUse Grep with hidden-excluding *.md glob is allowed",
         rc == 0 and body.get("permission") == "allow",
         f"rc={rc} perm={body.get('permission')}",
     )
@@ -404,18 +407,22 @@ def main() -> int:
         )
 
     # --- Tier-1: pattern-based search-tool judgement ---
-    expect("glob *.py is non-sensitive", CG._glob_can_match_sensitive("*.py") is False)
+    expect("glob *.py can match .env.py", CG._glob_can_match_sensitive("*.py") is True)
     expect(
-        "glob *.{py,sh,md} is non-sensitive",
-        CG._glob_can_match_sensitive("*.{py,sh,md}") is False,
+        "glob *.{py,sh,md} can match hidden credentials",
+        CG._glob_can_match_sensitive("*.{py,sh,md}") is True,
     )
     expect(
-        "glob tests/*.py is non-sensitive",
-        CG._glob_can_match_sensitive("tests/*.py") is False,
+        "glob tests/*.py can match hidden credentials",
+        CG._glob_can_match_sensitive("tests/*.py") is True,
     )
     expect(
-        "glob src/**/*.py is non-sensitive",
-        CG._glob_can_match_sensitive("src/**/*.py") is False,
+        "glob src/**/*.py can match hidden credentials",
+        CG._glob_can_match_sensitive("src/**/*.py") is True,
+    )
+    expect(
+        "hidden-excluding source glob is non-sensitive",
+        CG._glob_can_match_sensitive("src/**/[!.]*.py") is False,
     )
     expect("glob * is sensitive", CG._glob_can_match_sensitive("*") is True)
     expect("glob **/* is sensitive", CG._glob_can_match_sensitive("**/*") is True)
@@ -458,8 +465,11 @@ def main() -> int:
         stmp_path = Path(stmp)
         (stmp_path / ".env").write_text("KEY=value\n", encoding="utf-8")
         for inc, want in (
-            ("*.py", "allow"),
-            ("*.{py,sh,md}", "allow"),
+            ("*.py", "deny"),
+            ("*.{py,sh,md}", "deny"),
+            ("[!.]*.py", "allow"),
+            ("[!.]*.{py,sh,md}", "allow"),
+            ("!*.txt", "deny"),
             ("*", "deny"),
             ("*.json", "deny"),
         ):
@@ -508,8 +518,8 @@ def main() -> int:
             }
         )
         expect(
-            "grep ... | cut -d= -f1 allowed",
-            rc == 0 and body.get("permission") == "allow",
+            "grep ... | cut -d= -f1 denied: non-delimited lines can leak",
+            rc == 2 and body.get("permission") == "deny",
             f"rc={rc} perm={body.get('permission')}",
         )
 
@@ -576,8 +586,8 @@ def main() -> int:
             {**cmd_prefix, "command": f"source {env_file}"}, gate
         )
         expect(
-            "sourcing env allowed when gate on",
-            rc == 0 and body.get("permission") == "allow",
+            "sourcing env denied when gate on",
+            rc == 2 and body.get("permission") == "deny",
             f"rc={rc} perm={body.get('permission')}",
         )
 
@@ -593,8 +603,8 @@ def main() -> int:
             {**cmd_prefix, "command": f"sed -i s/x/y/ {env_file}"}, gate
         )
         expect(
-            "sed -i allowed when gate on",
-            rc == 0 and body.get("permission") == "allow",
+            "sed -i denied when gate on",
+            rc == 2 and body.get("permission") == "deny",
             f"rc={rc} perm={body.get('permission')}",
         )
         rc, body = run_guard_env(
@@ -657,13 +667,18 @@ def main() -> int:
             f"rc={rc} out={out!r}",
         )
 
-    # --- regression: gate_relaxed no longer excuses content greps ---
+    # Legacy redaction flags must not re-enable credential-path commands.
     gate_on = {"GUARD_REDACT_ACTIVE": "1"}
     env_arg = "/srv/app/.env"
     for cmd in (
         f"grep -n '' {env_arg}",
         f"grep TOKEN {env_arg}",
         f"grep -i secret {env_arg} | head -5",
+        f"grep -iE ARM {env_arg} | cut -d= -f1",
+        f"grep -o '.*' {env_arg} '^[A-Za-z0-9_]+='",
+        f"source {env_arg}; rm {env_arg}; printf '%s\\n' \"$API_KEY\"",
+        f"mv {env_arg} moved.txt",
+        f"cp {env_arg} /dev/stdout",
     ):
         rc, body = run_guard_env(
             {"hook_event_name": "beforeShellExecution", "command": cmd}, gate_on
@@ -677,7 +692,6 @@ def main() -> int:
         f"grep -oE '^[A-Za-z0-9_]+=' {env_arg} | sort -u",
         f"grep -c '^K=' {env_arg}",
         f"grep -q '^K=' {env_arg}",
-        f"grep -iE ARM {env_arg} | cut -d= -f1",
     ):
         rc, body = run_guard_env(
             {"hook_event_name": "beforeShellExecution", "command": cmd}, gate_on
@@ -780,6 +794,35 @@ def main() -> int:
         "mixed-case token is secret-looking",
         CG._looks_secret("Ab3dEf7hIj9kLmN") is True,
     )
+    long_path = "/home/example/projects/very-long-workspace-directory-name"
+    expect(
+        "long filesystem path is not secret-looking",
+        CG._looks_secret(long_path) is False,
+    )
+    expect(
+        "long token is still secret-looking",
+        CG._looks_secret("a" * 32) is True,
+    )
+    expect("DB_PWD is a secret key", CG._is_secret_key("DB_PWD") is True)
+
+    with tempfile.TemporaryDirectory() as htmp:
+        home = Path(htmp)
+        work = home / "work"
+        work.mkdir()
+        profile = "synthetic-profile-value-403"
+        (home / ".env").write_text(f"DEMO_TOKEN={profile}\n", encoding="utf-8")
+        rc, out = run_redact(
+            f"pwd {long_path}\nprofile {profile}\n",
+            cwd=work,
+            home=home,
+            extra_env={"PWD": long_path, "OLDPWD": long_path + "-old"},
+        )
+        expect("redact keeps working directory", rc == 0 and long_path in out, f"out={out!r}")
+        expect(
+            "redact leaves profile secrets to the path block",
+            rc == 0 and profile in out,
+            f"out={out!r}",
+        )
 
     with tempfile.TemporaryDirectory() as ctmp:
         ctmp_path = Path(ctmp)

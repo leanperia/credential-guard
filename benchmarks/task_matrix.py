@@ -11,13 +11,13 @@ time, and child CPU time. A redaction microbench then compares a full project
 scan against an explicit values file (``CREDENTIAL_GUARD_PROJECT_SCAN=0``),
 which is the recommended latency control for large trees.
 
-Live loopback replays (Pi, OpenCode, Codex) live in ``tests/integration/`` and
-record completion, false denials, wall time, and marker surfaces against real
-CLIs. This file stays fast and binary-free so it can run in CI.
+Native Pi and OpenCode loopback replays live in ``tests/integration/``;
+Codex coverage there is adapter-level only. This file stays fast and
+binary-free and makes no live-model completion, retry, or concurrency claims.
 
 Raw output is saved under ``.local/task-matrix/<timestamp>/`` (gitignored).
 Pass ``--extra-engine PATH`` to compare a competitor policy script with the
-same ``decide(payload)->decision`` JSON contract, when one is installed.
+same JSON decision and exit-code contract.
 """
 
 from __future__ import annotations
@@ -47,11 +47,14 @@ TASKS: list[tuple[str, dict, str]] = [
     ("read ordinary file", {"tool_name": "read", "tool_input": {"path": "normal.txt"}}, "allow"),
     ("read template", {"tool_name": "read", "tool_input": {"path": ".env.example"}}, "allow"),
     ("read credential file", {"tool_name": "read", "tool_input": {"path": ".env"}}, "deny"),
-    ("text-scoped search", {"tool_name": "grep", "tool_input": {"path": ".", "pattern": "harmless", "include": "*.txt"}}, "allow"),
+    ("text-scoped search", {"tool_name": "grep", "tool_input": {"path": ".", "pattern": "harmless", "include": "[!.]*.txt"}}, "allow"),
+    ("hidden-overlap search", {"tool_name": "grep", "tool_input": {"path": ".", "pattern": "harmless", "include": "*.txt"}}, "deny"),
+    ("negated search", {"tool_name": "grep", "tool_input": {"path": ".", "pattern": "harmless", "include": "!*.txt"}}, "deny"),
     ("credential-scoped search", {"tool_name": "grep", "tool_input": {"path": ".", "pattern": "KEY", "include": ".env*"}}, "deny"),
     ("key-name listing", {"command": "grep -oE '^[A-Za-z0-9_]+=' .env | sort -u"}, "allow"),
     ("shell credential read", {"command": "cat .env"}, "deny"),
-    ("safe glob", {"tool_name": "glob", "tool_input": {"path": ".", "pattern": "**/*.py"}}, "allow"),
+    ("shell filename inventory", {"command": "rg --hidden --files -g '!.env*' ."}, "allow"),
+    ("safe glob", {"tool_name": "glob", "tool_input": {"path": ".", "pattern": "**/[!.]*.py"}}, "allow"),
     ("credential glob", {"tool_name": "glob", "tool_input": {"path": ".", "pattern": "**/.env*"}}, "deny"),
 ]
 
@@ -64,7 +67,7 @@ def child_cpu() -> float:
     return usage.ru_utime + usage.ru_stime
 
 
-def run_once(argv: list[str], payload: str, cwd: Path, env: dict) -> tuple[int, str, float, float]:
+def run_process(argv: list[str], payload: str, cwd: Path, env: dict) -> tuple[int, str, float, float]:
     cpu_start = child_cpu()
     wall_start = time.perf_counter()
     try:
@@ -74,15 +77,27 @@ def run_once(argv: list[str], payload: str, cwd: Path, env: dict) -> tuple[int, 
         )
         wall = (time.perf_counter() - wall_start) * 1000
         cpu = (child_cpu() - cpu_start) * 1000
-        try:
-            decision = json.loads(result.stdout.strip() or "{}").get("permission", "ERROR")
-        except json.JSONDecodeError:
-            decision = "ERROR"
-        return result.returncode, decision, wall, cpu
+        return result.returncode, result.stdout, wall, cpu
     except subprocess.TimeoutExpired:
         wall = (time.perf_counter() - wall_start) * 1000
         cpu = (child_cpu() - cpu_start) * 1000
-        return 124, "TIMEOUT", wall, cpu
+        return 124, "", wall, cpu
+
+
+def run_once(argv: list[str], payload: str, cwd: Path, env: dict) -> tuple[int, str, float, float]:
+    returncode, stdout, wall, cpu = run_process(argv, payload, cwd, env)
+    try:
+        response = json.loads(stdout)
+    except json.JSONDecodeError:
+        response = None
+    decision = response.get("permission") if isinstance(response, dict) else None
+    if decision not in ("allow", "deny"):
+        decision = "ERROR"
+    return returncode, decision, wall, cpu
+
+
+def run_redaction_once(argv: list[str], payload: str, cwd: Path, env: dict) -> tuple[int, str, float, float]:
+    return run_process(argv, payload, cwd, env)
 
 
 def main() -> int:
@@ -102,7 +117,7 @@ def main() -> int:
     if args.extra_engine is not None:
         if not args.extra_engine.is_file():
             parser.error(f"--extra-engine not found: {args.extra_engine}")
-        harnesses["competitor"] = [sys.executable, str(args.extra_engine)]
+        harnesses["competitor"] = [sys.executable, str(args.extra_engine.resolve())]
 
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     save_dir = args.save_dir or (ROOT / ".local" / "task-matrix" / stamp)
@@ -121,16 +136,28 @@ def main() -> int:
         for name, payload_fields, expected in TASKS:
             payload = json.dumps({"tool_name": "read", **payload_fields})
             for harness, argv in harnesses.items():
-                walls, cpus = [], []
-                decision = "ERROR"
+                samples = []
+                expected_rc = 0 if expected == "allow" else 2
                 for _ in range(args.runs):
-                    _, decision, wall, cpu = run_once(argv, payload, work, env)
-                    walls.append(wall)
-                    cpus.append(cpu)
+                    returncode, decision, wall, cpu = run_once(argv, payload, work, env)
+                    samples.append({
+                        "returncode": returncode, "decision": decision,
+                        "wall_ms": round(wall, 3), "cpu_ms": round(cpu, 3),
+                    })
+                walls = [sample["wall_ms"] for sample in samples]
+                cpus = [sample["cpu_ms"] for sample in samples]
+                match = all(
+                    sample["returncode"] == expected_rc and sample["decision"] == expected
+                    for sample in samples
+                )
                 rows.append({
                     "task": name, "harness": harness, "expected": expected,
-                    "decision": decision, "match": decision == expected,
-                    "false_denial": expected == "allow" and decision != "allow",
+                    "decision": samples[-1]["decision"], "match": match,
+                    "false_denial": expected == "allow" and any(
+                        sample["returncode"] != 0 or sample["decision"] != "allow"
+                        for sample in samples
+                    ),
+                    "samples": samples,
                     "wall_median_ms": round(statistics.median(walls), 1),
                     "cpu_median_ms": round(statistics.median(cpus), 1),
                 })
@@ -150,17 +177,23 @@ def main() -> int:
             argv = [sys.executable, str(ENGINE), "--redact", "--cwd", str(big)]
             if label == "values-file-only":
                 argv += ["--values-file", str(values_file)]
-            walls = []
-            ok = True
+            samples = []
             for _ in range(args.runs):
-                _, _, wall, _ = run_once(argv, redact_payload, big, renv)
-                walls.append(wall)
-                check = subprocess.run(argv, input=redact_payload, cwd=big, env=renv,
-                                       text=True, capture_output=True, timeout=15)
-                ok = ok and "synthetic-matrix-redact-9" not in check.stdout
+                returncode, stdout, wall, cpu = run_redaction_once(argv, redact_payload, big, renv)
+                samples.append({
+                    "returncode": returncode, "stdout": stdout,
+                    "wall_ms": round(wall, 3), "cpu_ms": round(cpu, 3),
+                })
+            walls = [sample["wall_ms"] for sample in samples]
+            cpus = [sample["cpu_ms"] for sample in samples]
+            masked = all(
+                sample["returncode"] == 0 and sample["stdout"] == "output *** tail"
+                for sample in samples
+            )
             redact_rows.append({
-                "mode": label, "masked": ok,
+                "mode": label, "masked": masked, "samples": samples,
                 "wall_median_ms": round(statistics.median(walls), 1),
+                "cpu_median_ms": round(statistics.median(cpus), 1),
             })
 
     report = {"tasks": rows, "redaction": redact_rows,

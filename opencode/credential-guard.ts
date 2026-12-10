@@ -1,25 +1,33 @@
 import { spawn } from "node:child_process"
+import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const GUARD = fileURLToPath(new URL("../credential_guard.py", import.meta.url))
 const PYTHON = "python3"
-const MSG =
-  "Credential guard blocked this action. Do not read, Grep, or print " +
-  "credential files (.env*, *credentials*.json, *secrets*.json, *.pem/*.key). " +
-  "Key names only via SHELL: grep -oE '^[A-Za-z0-9_]+=' FILE | sort -u"
-
-// Output redaction is wired below (tool.execute.after), so the second line of
-// defence is live. Activate the engine's redaction gate for every pre-tool
-// decision: path-mentioning commands without content output (source,
-// sed -i, cp/mv/...) are relaxed, while content reads (cat/head/base64/env/ssh
-// and any non-keyname grep of a credential file) stay blocked. Without this
-// the gate is off and every mention is denied.
-const GATE_ENV: Record<string, string> = { GUARD_REDACT_ACTIVE: "1" }
+const CHECK_FAILED =
+  "Credential guard blocked this action because the policy check failed. " +
+  "Check that Python 3 and the policy engine are available."
 
 const DECIDE_TIMEOUT_MS = 10_000
 const REDACT_TIMEOUT_MS = 15_000
 const REDACT_MAX_BUFFER = 64 * 1024 * 1024
 const WITHHELD = "[redaction-failed: output withheld]"
+
+// A positive source glob such as *.txt can otherwise include .env.txt when
+// the backend includes hidden files. Keep benign searches but exclude hidden
+// basenames; the shared engine remains the final policy check.
+function excludeHiddenBasenames(pattern: string): string {
+  const slash = pattern.lastIndexOf("/")
+  const base = pattern.slice(slash + 1)
+  if (pattern.startsWith("!") || base.startsWith("!")) return pattern
+  const replacement = base === "*" ? "[!.]*" : base.startsWith("*.") ? `[!.]${base}` : base
+  return replacement === base ? pattern : `${pattern.slice(0, slash + 1)}${replacement}`
+}
+
+function scopeSearchInput(tool: string, input: Record<string, unknown>): void {
+  const key = tool === "grep" ? "include" : tool === "glob" ? "pattern" : undefined
+  if (key && typeof input[key] === "string") input[key] = excludeHiddenBasenames(input[key])
+}
 
 type ToolResult = { title?: string; output?: string; metadata?: unknown }
 
@@ -76,6 +84,15 @@ function runGuard(
       clearTimeout(timer)
       finish(code)
     })
+    child.stdin.on("error", () => {
+      try {
+        child.kill("SIGKILL")
+      } catch {
+        // Already exited; the result is still a failed guard invocation.
+      }
+      clearTimeout(timer)
+      finish(null)
+    })
     try {
       child.stdin.write(input)
       child.stdin.end()
@@ -86,7 +103,7 @@ function runGuard(
   })
 }
 
-async function allows(tool: string, args: Record<string, unknown>, cwd?: string): Promise<boolean> {
+async function denialReason(tool: string, args: Record<string, unknown>, cwd?: string): Promise<string | undefined> {
   const toolInput = args ?? {}
   const hook: Record<string, unknown> = {
     hook_event_name: "preToolUse",
@@ -94,11 +111,7 @@ async function allows(tool: string, args: Record<string, unknown>, cwd?: string)
     tool_input: toolInput,
     cwd,
   }
-  // OpenCode nests shell args under tool_input, but the engine reads the
-  // command from the top level. Worse, its path scan would treat the whole
-  // command string as a credential path (basename ".env") and deny before the
-  // redaction gate can relax a grep/source/sed. Hoist the command and drop
-  // the duplicate so `_classify_command` decides instead.
+  // Keep the shell command out of the engine's direct file-argument scan.
   if (typeof toolInput.command === "string" && toolInput.command.trim()) {
     hook.command = toolInput.command
     const rest: Record<string, unknown> = { ...toolInput }
@@ -110,16 +123,21 @@ async function allows(tool: string, args: Record<string, unknown>, cwd?: string)
     timeoutMs: DECIDE_TIMEOUT_MS,
     maxBuffer: 1024 * 1024,
     cwd,
-    env: { ...process.env, ...GATE_ENV },
+    env: { ...process.env },
   })
-  if (proc.status !== 0) {
-    return false
-  }
   try {
-    return JSON.parse(proc.stdout)?.permission === "allow"
+    const decision = JSON.parse(proc.stdout)
+    if (proc.status === 0 && decision?.permission === "allow") return undefined
+    if (
+      proc.status === 2 && decision?.permission === "deny" &&
+      typeof decision.agent_message === "string" && decision.agent_message.trim()
+    ) {
+      return decision.agent_message
+    }
   } catch {
-    return false
+    // Incomplete output or a failed engine must block the action.
   }
+  return CHECK_FAILED
 }
 
 // Send all display fields in one call so the project's values are collected once.
@@ -164,9 +182,13 @@ const CredentialGuard = async (input?: {
       hookInput: { tool: string },
       output: { args?: Record<string, unknown> },
     ) => {
-      if (!(await allows(hookInput.tool, output.args || {}, cwd))) {
-        throw new Error(MSG)
-      }
+      const args = output.args || {}
+      scopeSearchInput(hookInput.tool, args)
+      const toolCwd = hookInput.tool === "bash" && typeof args.workdir === "string" && args.workdir
+        ? resolve(cwd ?? process.cwd(), args.workdir)
+        : cwd
+      const reason = await denialReason(hookInput.tool, args, toolCwd)
+      if (reason) throw new Error(reason)
     },
     "tool.execute.after": async (
       _hookInput: { tool: string; args?: Record<string, unknown> },

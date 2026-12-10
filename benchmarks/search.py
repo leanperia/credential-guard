@@ -58,7 +58,7 @@ def main():
                 for file in range(8):
                     (unit_dir / f"source-{file}.py").touch()
         print(f"12,000 files, warm caches, {args.runs} samples per case")
-        for search, include in (("broad", {}), ("source-scoped", {"include": "*.py"})):
+        for search, include in (("broad", {}), ("source-scoped", {"include": "[!.]*.py"})):
             tool_input = {"path": str(tree), "pattern": "setting", **include}
             samples = {name: [] for name in engines}
             for engine in engines.values():

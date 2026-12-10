@@ -53,12 +53,14 @@ def pre_tool(event: dict, guard) -> int:
     store = (Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json").resolve()
     candidates = guard._paths_from_payload(policy_input)
     if tool == "Bash":
+        candidates.extend(guard._shell_tokens(command))
         candidates.extend(SHELL_WORD.findall(command))
 
     if any(is_codex_auth(path, cwd, store) for path in candidates):
         return block("Credential guard blocked access to the Codex sign-in store.")
-    if guard.decide(policy_input).get("permission") != "allow":
-        return block("Credential guard blocked this call. Inspect key names or file metadata only.")
+    decision = guard.decide(policy_input)
+    if decision.get("permission") != "allow":
+        return block(decision.get("agent_message") or "Credential guard blocked this call.")
     return 0
 
 
@@ -99,8 +101,7 @@ def main() -> int:
     try:
         import credential_guard as guard
 
-        # Withholding output is a backstop. Retain the strict pre-tool rules.
-        os.environ.pop("GUARD_REDACT_ACTIVE", None)
+        # Withholding output is a backstop; pre-tool path decisions stay strict.
         event = json.load(sys.stdin)
         if event["hook_event_name"] == "PreToolUse":
             return pre_tool(event, guard)

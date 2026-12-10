@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeReadFile": [
+      {
+        "command": "'/absolute/path/credential-guard/run_guard.sh'",
+        "failClosed": true
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "'/absolute/path/credential-guard/run_guard.sh'",
+        "failClosed": true
+      }
+    ]
+  }
+}
