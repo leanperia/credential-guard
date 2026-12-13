@@ -12,6 +12,7 @@ Credential Guard runs locally on **Linux** (including WSL2) using only the Pytho
 | --- | --- | --- | --- |
 | [OpenCode 1.x](#opencode-1x) | Tested on `1.19.6` | Pre-tool block + output redaction | Native CLI loopback replay (runs in CI) |
 | [Pi](#pi) | Tested on `1.9.0` | Pre-tool block + output redaction | Native CLI loopback replay (local) + adapter check in CI |
+| [Antigravity CLI](#antigravity-cli-agy) | Tested on `1.5.30` | Pre-tool block | Adapter, installer, and `agy plugin validate` tests (CI runs adapter + installer) |
 | [Codex CLI](#codex-cli) | Tested on `0.169.0`, `0.172.0` | Pre-tool block + post-tool Bash withhold | Adapter-level tests only |
 | [Cursor](#cursor-maintenance-mode) | Maintenance mode | Pre-tool read & shell block | Wrapper & protocol tests only |
 
@@ -21,7 +22,7 @@ Credential Guard runs locally on **Linux** (including WSL2) using only the Pytho
 
 **Blocked by default:**
 - **Credential files:** `.env`, `.env.*`, `*credentials*.json`, `*secrets*.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, SSH keys (`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`), `.netrc`, `.npmrc`, `.pypirc`, `.htpasswd`, `kubeconfig`, and symlinks pointing to any of them.
-- **Scoped config & auth stores:** `credentials`/`config` under `.aws`, `.ssh`, `.azure`, `.gcloud`, `.kube`, `.docker`; active OpenCode, Pi, and Codex `auth.json` / `mcp-auth.json` stores; and any configured `CREDENTIAL_GUARD_VALUES_FILE`.
+- **Scoped config & auth stores:** `credentials`/`config` under `.aws`, `.ssh`, `.azure`, `.gcloud`, `.kube`, `.docker`; active OpenCode, Pi, Codex, and Antigravity (`antigravity-oauth-token`) auth stores; and any configured `CREDENTIAL_GUARD_VALUES_FILE`.
 - **Shell dumps & credential-path commands:** `env`, `printenv`, `export -p`, and shell commands mentioning credential paths (including `cat`, `source`, `cp`, `mv`, `rm`, `sed -i`, `ssh`, `scp`, `rsync`).
 - **Broad searches:** Grep or Glob calls whose file filter or search directory could include credential files.
 
@@ -86,6 +87,32 @@ pi --extension /absolute/path/credential-guard/pi/credential-guard.ts
 - Redacts completed tool-result `content`, `details`, and `structuredContent` before the next provider request and final session persistence.
 
 > **Host-side raw-output limitation:** Pi emits Bash `tool_execution_update` events before `tool_result` filtering runs, and truncated Bash output can be written unfiltered to a `0600` `/tmp/pi-bash-*.log` spool before the extension sees it. The extension cannot retroactively filter those host surfaces; treat local Pi logs and spool files as sensitive data.
+
+### Antigravity CLI (`agy`)
+
+Requires Python 3 on `PATH`. Tested with Antigravity CLI `1.5.30`.
+
+From the checkout root, install the plugin globally (into `~/.gemini/config/plugins/credential-guard`) or into a single workspace (`.agents/plugins/credential-guard`):
+
+```sh
+# Global install (all projects):
+python3 antigravity/install.py
+
+# Or workspace-only install:
+python3 antigravity/install.py --workspace /path/to/workspace
+```
+
+Antigravity skips symlinked plugin directories during discovery, so the installer creates a real plugin directory containing `plugin.json` and a `hooks.json` pointing at this checkout's `antigravity/run_guard.py` (paths with spaces are quoted). Updates in your checkout take effect immediately without reinstalling.
+
+- **Verify the install:** `python3 antigravity/install.py --check` (add `--workspace /path/to/workspace` for a workspace install)
+- **Uninstall:** remove the `credential-guard` directory reported by `--check`.
+
+**Behavior & limitations:**
+- Gates `PreToolUse` across all tools (`matcher: "*"`), including `read_file`, `view_file`, `edit_file`, `write_file`, `run_command`, `grep_search`, and `find_by_name`.
+- Screens only target paths for edit/write tools so code or prose mentioning `.env` in `app.py` or `README.md` is not falsely blocked.
+- Protects Antigravity's `antigravity-oauth-token` under `~/.gemini/antigravity*` and active session data directories.
+- **No post-tool output redaction:** Antigravity's `PostToolUse` hook contract does not pass tool output to the hook, so protection is pre-tool only.
+- **Fail-open host caveat:** `antigravity/run_guard.py` catches internal errors and exits `0` with `{"decision": "deny"}` so it fails closed whenever Python runs. However, Antigravity user/workspace hooks fail open if the host cannot launch `python3` or the hook times out (organization-required hooks fail closed).
 
 ### Codex CLI
 

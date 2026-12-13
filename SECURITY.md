@@ -6,7 +6,7 @@ Include the adapter, the Credential Guard revision, and a reproduction that uses
 
 ## What a report should show
 
-A report is in scope when, on Linux, the Python policy or a supported adapter (OpenCode, Pi, Codex, or the Cursor wrapper) allows a tool call that this repository says it denies. The usual case is a content-producing read or a search that can include a credential file, demonstrated with a synthetic fixture.
+A report is in scope when, on Linux, the Python policy or a supported adapter (OpenCode, Pi, Antigravity CLI, Codex, or the Cursor wrapper) allows a tool call that this repository says it denies. The usual case is a content-producing read or a search that can include a credential file, demonstrated with a synthetic fixture.
 
 ## Accepted limits
 

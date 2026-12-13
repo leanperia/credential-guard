@@ -152,6 +152,7 @@ class CredentialGuardRegressions(unittest.TestCase):
                 agent / "mcp-auth.json",
                 root / "xdg-config" / "opencode" / "auth.json",
                 root / "xdg-data" / "opencode" / "auth.json",
+                home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token",
                 values_file,
             ]
             env = {

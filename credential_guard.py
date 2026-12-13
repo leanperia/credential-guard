@@ -295,6 +295,8 @@ def _client_credential_paths() -> set[str]:
     for directory in agent_dirs:
         add(os.path.join(directory, "auth.json"))
         add(os.path.join(directory, "mcp-auth.json"))
+    for subdir in ("antigravity-cli", "antigravity", "antigravity-ide"):
+        add(os.path.join(home, ".gemini", subdir, "antigravity-oauth-token"))
     add(os.environ.get("CREDENTIAL_GUARD_VALUES_FILE"))
     return paths
 
