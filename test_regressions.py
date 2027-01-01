@@ -301,6 +301,59 @@ class CredentialGuardRegressions(unittest.TestCase):
                             })
                             self.assertEqual(decision["permission"], "deny")
 
+    def test_non_path_strings_raising_value_error_do_not_crash_guard(self):
+        # Embedded NUL bytes raise ValueError in os.stat/Path.resolve on all platforms.
+        self.assertFalse(guard._is_sensitive_path("prefix\x00suffix"))
+        self.assertIsNone(guard._resolve_existing("prefix\x00suffix", {}))
+        self.assertEqual(
+            guard.decide({
+                "hook_event_name": "preToolUse",
+                "tool_name": "StrReplace",
+                "tool_input": {
+                    "path": "notes.md",
+                    "old_string": "before\x00after",
+                    "new_string": "updated",
+                },
+            })["permission"],
+            "allow",
+        )
+
+        # Windows Python 3.12 raises ValueError ("stat: path too long for Windows")
+        # when _walk_paths passes long old_string/new_string payloads to Path.resolve().
+        real_resolve = Path.resolve
+
+        def fake_resolve(path_obj, *args, **kwargs):
+            if len(str(path_obj)) > 200:
+                raise ValueError("stat: path too long for Windows")
+            return real_resolve(path_obj, *args, **kwargs)
+
+        with patch.object(Path, "resolve", fake_resolve):
+            self.assertEqual(
+                guard.decide({
+                    "hook_event_name": "preToolUse",
+                    "tool_name": "StrReplace",
+                    "tool_input": {
+                        "path": "notes.md",
+                        "old_string": "x" * 300,
+                        "new_string": "y" * 300,
+                    },
+                })["permission"],
+                "allow",
+            )
+            # Basename sensitivity checks still deny even when Path.resolve raises ValueError.
+            self.assertEqual(
+                guard.decide({
+                    "hook_event_name": "preToolUse",
+                    "tool_name": "StrReplace",
+                    "tool_input": {
+                        "path": ("a/" * 120) + ".env",
+                        "old_string": "x" * 300,
+                        "new_string": "y" * 300,
+                    },
+                })["permission"],
+                "deny",
+            )
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the Pi adapter")
     def test_pi_adapter_blocks_and_redacts(self):
         test_file = Path(guard.__file__).parent / "pi" / "credential-guard.test.mjs"
