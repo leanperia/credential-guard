@@ -31,7 +31,7 @@ import shlex
 import sys
 import time
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
@@ -186,7 +186,7 @@ def _basename(path: str | None) -> str:
     if not path:
         return ""
     p = path.strip().strip("\"'")
-    return Path(p.replace("\\", "/").split("/")[-1]).name
+    return PurePosixPath(p.replace("\\", "/").split("/")[-1]).name
 
 
 def _user_exists(user: str) -> bool:
@@ -305,13 +305,14 @@ def _client_credential_paths() -> set[str]:
 # Windows drive prefixes like "C://..." are not mistaken for URLs.
 _URL_SCHEME_RE = re.compile(r"(?:^|=)[A-Za-z][A-Za-z0-9+.-]+://")
 _WIN_EXTENDED_DRIVE_RE = re.compile(r"^[\\/]{2}[?.][\\/][A-Za-z]:")
+_IS_WINDOWS = os.name == "nt"
 
 
 def _file_url_to_local_path(raw: str) -> str | None:
     """Convert a local ``file:///...`` URL to a filesystem path, else ``None``."""
     if raw.lower().startswith("file:///"):
         rest = raw[7:]
-        if os.name == "nt" and len(rest) >= 3 and rest[1].isalpha() and rest[2] == ":":
+        if _IS_WINDOWS and len(rest) >= 3 and rest[1].isalpha() and rest[2] == ":":
             return rest[1:]
         return rest
     return None
@@ -325,7 +326,7 @@ def _is_unc_path(raw: str) -> bool:
     until TCP timeout. Local extended-length drive paths (``\\\\?\\C:\\...``) stay
     resolvable. On POSIX, ``//path`` is a local path and must still be resolved.
     """
-    if os.name != "nt" or len(raw) < 2:
+    if not _IS_WINDOWS or len(raw) < 2:
         return False
     if raw[0] in "/\\" and raw[1] in "/\\":
         return not bool(_WIN_EXTENDED_DRIVE_RE.match(raw))

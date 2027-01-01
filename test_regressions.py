@@ -385,7 +385,7 @@ class CredentialGuardRegressions(unittest.TestCase):
 
             # Windows UNC paths must never hit realpath/resolve, while basename rules still deny.
             fs_calls.clear()
-            with patch.object(guard.os, "name", "nt"):
+            with patch.object(guard, "_IS_WINDOWS", True):
                 for unc in (
                     "//script.googleapis.com/v1/projects/abc/deployments",
                     r"\\script.googleapis.com\v1\projects\abc\deployments",
