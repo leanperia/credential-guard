@@ -354,6 +354,87 @@ class CredentialGuardRegressions(unittest.TestCase):
                 "deny",
             )
 
+    def test_urls_and_windows_unc_paths_do_not_trigger_fs_resolution(self):
+        real_realpath = guard.os.path.realpath
+        real_resolve = Path.resolve
+        fs_calls: list[str] = []
+
+        def tracking_realpath(p, *args, **kwargs):
+            fs_calls.append(str(p))
+            return real_realpath(p, *args, **kwargs)
+
+        def tracking_resolve(path_obj, *args, **kwargs):
+            fs_calls.append(str(path_obj))
+            return real_resolve(path_obj, *args, **kwargs)
+
+        url = "https://script.googleapis.com/v1/projects/abc/deployments"
+        with (
+            patch.object(guard.os.path, "realpath", side_effect=tracking_realpath),
+            patch.object(Path, "resolve", tracking_resolve),
+        ):
+            decision = guard.decide({
+                "hook_event_name": "beforeShellExecution",
+                "cwd": "/tmp",
+                "command": f"curl -s {url} --url={url}",
+            })
+            self.assertEqual(decision["permission"], "allow")
+            self.assertFalse(
+                any("script.googleapis.com" in call for call in fs_calls),
+                f"unexpected fs resolution on URL: {fs_calls}",
+            )
+
+            # Windows UNC paths must never hit realpath/resolve, while basename rules still deny.
+            fs_calls.clear()
+            with patch.object(guard.os, "name", "nt"):
+                for unc in (
+                    "//script.googleapis.com/v1/projects/abc/deployments",
+                    r"\\script.googleapis.com\v1\projects\abc\deployments",
+                    "/\\script.googleapis.com/v1/projects/abc/deployments",
+                    r"\\?\UNC\script.googleapis.com\v1\deployments",
+                ):
+                    with self.subTest(unc=unc):
+                        self.assertFalse(guard._is_sensitive_path(unc))
+                        self.assertIsNone(guard._resolve_existing(unc, {}))
+                self.assertTrue(guard._is_sensitive_path("//server/share/.env"))
+                self.assertTrue(guard._is_sensitive_path(r"\\server\share\.aws\credentials"))
+                self.assertFalse(
+                    any("script.googleapis.com" in call or "server" in call for call in fs_calls),
+                    f"unexpected fs resolution on Windows UNC path: {fs_calls}",
+                )
+                # Local Windows extended-length drive paths and C:// paths remain resolvable.
+                self.assertFalse(guard._is_unc_path(r"\\?\C:\Users\User\notes.txt"))
+                self.assertFalse(guard._skip_fs_resolve("C://Users/User/notes.txt"))
+
+        # Non-URL colon syntax (git ref:path, scp host:path) stays denied.
+        self.assertEqual(
+            guard.decide({"command": "git show HEAD:.env"})["permission"],
+            "deny",
+        )
+        self.assertEqual(
+            guard.decide({"command": "scp host:/srv/.env ."})["permission"],
+            "deny",
+        )
+
+        # On POSIX, leading // is a local path and must still resolve symlinks.
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root / ".env"
+            target.write_text("SECRET=1\n")
+            link = root / "notes.txt"
+            link.symlink_to(target)
+            self.assertTrue(guard._is_sensitive_path("/" + str(link)))
+
+            # Local file:/// URLs to scoped credential stores stay denied.
+            home = root / "home"
+            auth = home / ".local" / "share" / "opencode" / "auth.json"
+            auth.parent.mkdir(parents=True)
+            auth.write_text("{}\n")
+            with patch.dict("os.environ", {"HOME": str(home)}, clear=True):
+                self.assertEqual(
+                    guard.decide({"command": f"curl -s file://{auth}"})["permission"],
+                    "deny",
+                )
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the Pi adapter")
     def test_pi_adapter_blocks_and_redacts(self):
         test_file = Path(guard.__file__).parent / "pi" / "credential-guard.test.mjs"

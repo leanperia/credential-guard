@@ -301,11 +301,55 @@ def _client_credential_paths() -> set[str]:
     return paths
 
 
+# URL schemes have at least 2 characters before "://" (RFC 3986), so single-letter
+# Windows drive prefixes like "C://..." are not mistaken for URLs.
+_URL_SCHEME_RE = re.compile(r"(?:^|=)[A-Za-z][A-Za-z0-9+.-]+://")
+_WIN_EXTENDED_DRIVE_RE = re.compile(r"^[\\/]{2}[?.][\\/][A-Za-z]:")
+
+
+def _file_url_to_local_path(raw: str) -> str | None:
+    """Convert a local ``file:///...`` URL to a filesystem path, else ``None``."""
+    if raw.lower().startswith("file:///"):
+        rest = raw[7:]
+        if os.name == "nt" and len(rest) >= 3 and rest[1].isalpha() and rest[2] == ":":
+            return rest[1:]
+        return rest
+    return None
+
+
+def _is_unc_path(raw: str) -> bool:
+    """True for Windows UNC / network share paths (e.g. ``//host/share``, ``\\\\host\\share``).
+
+    On Windows, passing a UNC path to ``os.path.realpath()`` / ``Path.resolve()`` /
+    ``Path.exists()`` triggers a synchronous SMB/MUP network lookup that can hang
+    until TCP timeout. Local extended-length drive paths (``\\\\?\\C:\\...``) stay
+    resolvable. On POSIX, ``//path`` is a local path and must still be resolved.
+    """
+    if os.name != "nt" or len(raw) < 2:
+        return False
+    if raw[0] in "/\\" and raw[1] in "/\\":
+        return not bool(_WIN_EXTENDED_DRIVE_RE.match(raw))
+    return False
+
+
+def _skip_fs_resolve(raw: str) -> bool:
+    """True when ``raw`` is a URL or Windows UNC path that must not hit the filesystem."""
+    return bool(_URL_SCHEME_RE.search(raw)) or _is_unc_path(raw)
+
+
 def _is_client_credential_path(path: str | None) -> bool:
-    if not path or not path.strip().strip("\"'"):
+    if not path:
+        return False
+    raw = path.strip().strip("\"'")
+    if not raw:
+        return False
+    local_from_file_url = _file_url_to_local_path(raw)
+    if local_from_file_url is not None:
+        raw = local_from_file_url
+    if _skip_fs_resolve(raw):
         return False
     try:
-        resolved = os.path.realpath(_expanduser_safe(path.strip().strip("\"'")))
+        resolved = os.path.realpath(_expanduser_safe(raw))
     except (OSError, RuntimeError, ValueError):
         return False
     return resolved in _client_credential_paths()
@@ -317,16 +361,19 @@ def _is_sensitive_path(path: str | None) -> bool:
         return False
     if _is_client_credential_path(path):
         return True
+    raw = path.strip().strip("\"'")
     name = _basename(path)
-    parent = ""
-    try:
-        parent = Path(path.strip().strip("\"'")).parent.name
-    except Exception:
-        parent = ""
+    parts = [part for part in raw.replace("\\", "/").split("/") if part]
+    parent = parts[-2] if len(parts) >= 2 else ""
     if _name_is_sensitive(name, parent):
         return True
+    local_from_file_url = _file_url_to_local_path(raw)
+    if local_from_file_url is not None:
+        raw = local_from_file_url
+    if not raw or _skip_fs_resolve(raw):
+        return False
     try:
-        expanded = _expanduser_safe(path.strip().strip("\"'"))
+        expanded = _expanduser_safe(raw)
         resolved = Path(expanded).resolve()
         if _name_is_sensitive(resolved.name, resolved.parent.name):
             return True
@@ -342,7 +389,7 @@ def _is_sensitive_path_in_context(path: str | None, payload: dict | None) -> boo
     if not path or payload is None:
         return False
     raw = path.strip().strip("\"'")
-    if not raw or Path(raw).is_absolute():
+    if not raw or _skip_fs_resolve(raw) or Path(raw).is_absolute():
         return False
     bases: list[str] = []
     cwd = payload.get("cwd")
@@ -501,7 +548,10 @@ def _glob_can_match_sensitive(pattern: str | None) -> bool:
 
 
 def _resolve_existing(path: str, payload: dict) -> Path | None:
-    raw = Path(_expanduser_safe(path))
+    raw_str = _expanduser_safe(path.strip().strip("\"'"))
+    if not raw_str or _skip_fs_resolve(raw_str):
+        return None
+    raw = Path(raw_str)
     candidates: list[Path] = []
     if raw.is_absolute():
         candidates.append(raw)
@@ -609,7 +659,10 @@ def _search_hits_configured_path(
             if resolved is not None:
                 root = resolved.resolve()
             else:
-                raw = Path(_expanduser_safe(p))
+                raw_str = _expanduser_safe(p.strip().strip("\"'"))
+                if not raw_str or _skip_fs_resolve(raw_str):
+                    continue
+                raw = Path(raw_str)
                 if raw.is_absolute():
                     root = raw.resolve()
                 elif isinstance(payload.get("cwd"), str) and payload["cwd"]:
@@ -890,7 +943,11 @@ def _command_mentions_sensitive(command: str, payload: dict | None = None) -> bo
     tokens = set(_shell_tokens(command))
     tokens.update(re.findall(r"[^\s\"';|&<>]+", command))
     for tok in tokens:
-        if ":" in tok and _is_sensitive_path_in_context(tok.split(":", 1)[-1], payload):
+        if (
+            ":" in tok
+            and not _URL_SCHEME_RE.search(tok)
+            and _is_sensitive_path_in_context(tok.split(":", 1)[-1], payload)
+        ):
             return True
         if _is_sensitive_path_in_context(tok, payload):
             return True
