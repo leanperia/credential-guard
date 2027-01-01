@@ -330,7 +330,7 @@ def _is_sensitive_path(path: str | None) -> bool:
         resolved = Path(expanded).resolve()
         if _name_is_sensitive(resolved.name, resolved.parent.name):
             return True
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         pass
     return False
 
@@ -520,7 +520,7 @@ def _resolve_existing(path: str, payload: dict) -> Path | None:
         try:
             if c.exists():
                 return c
-        except OSError:
+        except (OSError, ValueError):
             continue
     return None
 
